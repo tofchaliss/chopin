@@ -5,6 +5,8 @@
     chopin status [TASK]                 state, metrics, pending approval
     chopin run "..." --dry-run           build, test and review on local branches only
     chopin run "..." --primary themis    lead in another repository of the project
+    chopin run "step R7" --record EDR-REBUILD-01   build one step of an approved record:
+                                         the architect specifies, it does not redesign
     chopin design "..." [--primary themis]  design only: Claude writes the document (e.g. an
                                          EDR), OpenAI reviews it, you approve; no code
     chopin revise  [TASK] -m FEEDBACK    design discussion: architect redesigns with it
@@ -105,6 +107,8 @@ def render(task: Task, state: StateManager | None = None) -> str:
     ]
     if state:
         lines.append(f"artifacts:  {state.artifact_path(task.id, '')}")
+    if task.record:
+        lines.append(f"record:     {task.record}")
     if task.spec:
         lines.append(f"design:     {artifact(ARTIFACTS['architecture'])}")
     if task.documents:
@@ -164,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
                      help="local branches only: build, test and review, but never push, open a PR or wait for the VM")
     run.add_argument("--primary", metavar="REPO",
                      help="with -p: the repository this feature leads in (default: the project's first)")
+    run.add_argument("--record", metavar="DOC",
+                     help="the approved design record this feature builds a step of, in the primary "
+                          "repository: a path or a name without its extension (e.g. EDR-REBUILD-01)")
     design = sub.add_parser("design", help="start a design-only task: the document is the deliverable")
     design.add_argument("request", nargs="+")
     design.add_argument("--base", action="append", default=[], metavar="REPO=BRANCH",
@@ -221,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.cmd in ("run", "design"):
                 task = orch.start(" ".join(args.request), bases=bases, dry_run=args.dry_run,
-                                  design=args.cmd == "design")
+                                  design=args.cmd == "design", record=getattr(args, "record", None))
             elif args.cmd == "revise":
                 task = orch.revise(args.task, args.message)
             elif args.cmd == "verify":

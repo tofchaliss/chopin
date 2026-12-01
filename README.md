@@ -146,6 +146,7 @@ $CHOPIN status                                    # state, iterations, cost, bra
 $CHOPIN run "..." --dry-run                       # local branches only: build, test, review; no push/PR/VM
 $CHOPIN run "..." --primary themis                # lead in Themis (a Themis-only milestone)
 $CHOPIN design "Write EDR-REBUILD-02: ..." --primary themis   # design only: the EDR is the deliverable
+$CHOPIN run "step R7: ..." --record EDR-REBUILD-01 --primary themis   # build one step of an approved EDR
 $CHOPIN design "Add D48 to EDR-REBUILD-01 from the review of D47" --primary themis
 $CHOPIN revise -m "feedback on the design"        # design discussion: the architect redesigns; repeat
 $CHOPIN approve -m "spec looks right"             # design approval (every feature), push approval
@@ -205,6 +206,25 @@ several independent reviews, each turning into new numbered decisions, before st
 With `-p`, the document lands in the primary repository (`--primary themis` for a Themis EDR); the
 other repositories are context for the reviewer. The files the request names are sent whole: name
 the EDR (`EDR-REBUILD-01`) to revise it.
+
+### Building a step of an approved record
+
+Once a record is approved, its steps are built one at a time: `chopin run "step R7: ..."
+--record EDR-REBUILD-01`. The record (a path, or a name without its extension, in the primary
+repository) changes what each role is told:
+
+- **Architect:** the record goes first in its context, whole, with the brief that its decisions are
+  taken: specify the step as the record decides it, do not reopen, change or add decisions, and put
+  whatever the record leaves open (or gets wrong about the code) under open questions. Every
+  acceptance criterion names the decision it checks, and the record itself is a file to change.
+- **Claude Code:** reads the record and builds what it decides; where the specification and the
+  record differ, the record wins. It records what it built in the record, the way the repository
+  does (in Themis, a "Step … as built" section).
+- **Reviewers:** code, security and final review each get the record's text; a departure from one of
+  its decisions is a high finding. Owner guidance given on `resume -g` overrides both the
+  specification and the record.
+
+Everything else is a normal feature: quality gate, reviews, push approval, VM check.
 
 ### Enterprise-VM verification
 
