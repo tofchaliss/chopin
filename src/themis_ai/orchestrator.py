@@ -113,9 +113,10 @@ class Orchestrator:
         ``bases`` overrides the base branch per repository name (e.g. Themis work
         that builds on an integration branch instead of main). ``design`` makes
         it a design task: the deliverable is a document in the primary
-        repository, the others are context. ``record`` names the approved
-        design (a path, or a file name without its extension, e.g.
-        EDR-REBUILD-01) this feature builds a step of.
+        repository, the others are context. ``record`` names a design record
+        (a path, or a file name without its extension, e.g. EDR-REBUILD-01):
+        the approved one a feature builds a step of, or the one a design task
+        revises, which the reviewer then reads first, as it stands.
         """
         bases = dict(bases or {})
         unknown = set(bases) - set(self.repos)
@@ -124,8 +125,6 @@ class Orchestrator:
         wf = self.cfg.workflow
         base = bases.pop(self.primary, wf.base_branch)
         self._preflight(base)
-        if record and design:
-            raise PreflightError("a design task writes the record; --record is for building from one")
         record_path = self._resolve_record(record) if record else ""
         task = Task.create(request, base, wf.branch_prefix, wf.max_iterations, repo=self.primary,
                            kind="design" if design else "feature")
@@ -276,7 +275,8 @@ class Orchestrator:
     def advance(self, task: Task) -> Task:
         handlers: dict[TaskState, Callable[[Task], None]] = {
             TaskState.NEW: lambda t: t.transition(
-                TaskState.DRAFTING if t.kind == "design" else TaskState.ANALYZING),
+                TaskState.ANALYZING if t.kind != "design"
+                else TaskState.DOC_REVIEW if t.record else TaskState.DRAFTING),
             TaskState.DRAFTING: self._draft,
             TaskState.DOC_REVIEW: self._doc_review,
             TaskState.ANALYZING: self._analyze,
@@ -382,8 +382,10 @@ class Orchestrator:
     # ---------------------------------------------------------- design tasks
     def _draft(self, task: Task) -> None:
         revising = task.pending_feedback is not None
+        request = task.request + (f"\n\nThe document under work is `{task.record}`."
+                                  if task.record else "")
         result = self.implementer.write_document(
-            task.request, feedback=task.pending_feedback, session_id=task.claude_session_id,
+            request, feedback=task.pending_feedback, session_id=task.claude_session_id,
             env=self._run_env(task) or None)
         self._account(task, result.usage, "claude")
         if result.session_id:
@@ -399,7 +401,8 @@ class Orchestrator:
 
     def _doc_review(self, task: Task) -> None:
         changed = self.git.changed_files(task.base_branch)
-        if not changed:
+        # A record under revision is reviewed even before anything has changed.
+        if not changed and not task.record:
             self._to_fixing(task, "No document was written: nothing changed relative to "
                                   f"{task.base_branch}. Write the document the task asks for.", "empty diff")
             return
@@ -410,7 +413,8 @@ class Orchestrator:
                                   f"({', '.join(self.cfg.workflow.design_paths)}). Undo your changes to:\n"
                             + "\n".join(f"- {f}" for f in outside), f"{len(outside)} non-document change(s)")
             return
-        task.documents = [f for f in changed if (self.root / f).exists()]
+        task.documents = list(dict.fromkeys(
+            ([task.record] if task.record else []) + [f for f in changed if (self.root / f).exists()]))
         oa = self.cfg.openai
         diff = self.git.diff(task.base_branch)
         # Documents go whole, smallest first, in up to half the input budget; a
@@ -454,9 +458,14 @@ class Orchestrator:
                         {"commit": "commit it on the branch", "merge": f"merge it into {task.base_branch}",
                          "push": "push the branch" + (" and open the PR" if self.cfg.workflow.pull_request
                                                       else "")}.get(self.cfg.workflow.delivery, "deliver it"))
+            if not self.git.changed_files(task.base_branch):
+                delivery = "close the task (nothing changed, nothing to deliver)"
+                accepted = f"{', '.join(task.documents)} as it stands"
+            else:
+                accepted = ", ".join(task.documents) or "the change"
             self._request_approval(task, "approve_design",
-                                   f"the reviewer accepted {', '.join(task.documents) or 'the change'}; "
-                                   f"approve to {delivery}, or revise / reject")
+                                   f"the reviewer accepted {accepted}; approve to {delivery}, "
+                                   "or revise / reject")
             return
         if status is False:
             task.approval = None
@@ -549,6 +558,10 @@ class Orchestrator:
 
     def _deliver(self, task: Task) -> None:
         delivery = self.cfg.workflow.delivery
+        if task.kind == "design" and not self.git.changed_files(task.base_branch):
+            self._finish(task, f"reviewed; {task.record or 'the document'} needed no change, "
+                               "nothing to deliver")
+            return
         if task.dry_run:
             branches = ", ".join(f"{r.name}:{task.branch}" for r in self._involved(task))
             task.transition(TaskState.COMPLETED, f"dry run: reviewed and committed on local branches "
@@ -830,7 +843,7 @@ class Orchestrator:
 
     def _review_request(self, task: Task) -> str:
         request = task.request
-        if task.record:
+        if task.record and task.kind != "design":
             request += (f"\n\n## Record of decision: `{task.record}`\n\nThis change builds a step of "
                         "the approved record below. A departure from one of its decisions is a high "
                         "finding, unless the owner decided otherwise (see below). The record's own "

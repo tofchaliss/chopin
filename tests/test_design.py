@@ -199,3 +199,54 @@ def test_a_document_too_large_to_send_whole_is_reviewed_by_its_diff(design, repo
     assert "+- REBUILD D48" in review["diff"]
     total = sum(len(review[k]) for k in ("request", "documents", "context")) + len(review["diff"])
     assert total <= config.openai.input_budget_chars + 20_000
+
+
+@pytest.fixture
+def psirt(repo):
+    (repo / "docs").mkdir(exist_ok=True)
+    (repo / "docs" / "EDR-PSIRT-02.md").write_text("# EDR-PSIRT-02\n\nRevision 3.\n\nD12 joins are a person's act.\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "psirt")
+    return repo
+
+
+def test_a_record_is_reviewed_first_then_revised_with_the_findings(design, psirt, config):
+    orch, architect, author = design(
+        drafts=[{"docs/EDR-PSIRT-02.md": "# EDR-PSIRT-02\n\nRevision 4.\n\nD12 joins are a person's act.\n"}],
+        reviews=[False, True])
+    task = orch.start("Next review round of EDR-PSIRT-02 revision 3; take in the findings as revision 4",
+                      design=True, record="EDR-PSIRT-02")
+
+    assert task.record == "docs/EDR-PSIRT-02.md"
+    assert path(task)[:4] == ["DOC_REVIEW", "DRAFTING", "DOC_REVIEW", "DESIGN_READY"]
+    first = architect.doc_reviews[0]
+    # The reviewer read the record as it stands, before Claude touched it.
+    assert "### docs/EDR-PSIRT-02.md\n\n# EDR-PSIRT-02\n\nRevision 3." in first["documents"]
+    assert first["diff"] == "" and "Record of decision" not in first["request"]
+    assert "docs/EDR-PSIRT-02.md (named in the request)" not in first["context"]
+    # Claude's first call is the revision, with the findings and the document named.
+    assert "D3 is wrong about today" in author.calls[0]["feedback"]
+    assert "+Revision 4." in architect.doc_reviews[1]["diff"]
+    task = orch.decide(task.id, True)
+    assert task.state is TaskState.COMPLETED, task.last_error
+
+
+def test_a_record_accepted_as_it_stands_closes_with_nothing_to_deliver(design, psirt, config, tmp_path):
+    config.workflow.delivery = "push"   # no remote: a push would fail
+    orch, architect, author = design(reviews=[True])
+    task = orch.start("Review EDR-PSIRT-02", design=True, record="EDR-PSIRT-02")
+    assert author.calls == [] and "as it stands" in task.approval.reason
+    assert "nothing to deliver" in task.approval.reason
+    task = orch.decide(task.id, True)
+    assert task.state is TaskState.COMPLETED, task.last_error
+    assert "needed no change" in task.transitions[-1].note and task.pull_requests == {}
+
+
+def test_cli_design_with_a_record(psirt, config, monkeypatch, tmp_path, capsys):
+    cfg = tmp_path / "target.yaml"
+    cfg.write_text(f"target: {{name: themis}}\nworkflow: {{state_dir: {config.workflow.state_dir}}}\n")
+    monkeypatch.setattr(cli, "build_orchestrator", lambda repos: Orchestrator(
+        repos[0].root, repos[0].cfg, FakeArchitect(), FakeAuthor(repos[0].root, [])))
+    assert cli.main(["-c", str(cfg), "-w", str(psirt), "design", "Review it",
+                     "--record", "EDR-PSIRT-02"]) == 10
+    assert "record:     docs/EDR-PSIRT-02.md" in capsys.readouterr().out
