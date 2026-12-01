@@ -107,13 +107,15 @@ class Orchestrator:
 
     # ------------------------------------------------------------------ API
     def start(self, request: str, bases: dict[str, str] | None = None, *,
-              dry_run: bool = False, design: bool = False) -> Task:
+              dry_run: bool = False, design: bool = False, record: str | None = None) -> Task:
         """Task planner entry point: create a task on its own branch and run it.
 
         ``bases`` overrides the base branch per repository name (e.g. Themis work
         that builds on an integration branch instead of main). ``design`` makes
         it a design task: the deliverable is a document in the primary
-        repository, the others are context.
+        repository, the others are context. ``record`` names the approved
+        design (a path, or a file name without its extension, e.g.
+        EDR-REBUILD-01) this feature builds a step of.
         """
         bases = dict(bases or {})
         unknown = set(bases) - set(self.repos)
@@ -122,10 +124,14 @@ class Orchestrator:
         wf = self.cfg.workflow
         base = bases.pop(self.primary, wf.base_branch)
         self._preflight(base)
+        if record and design:
+            raise PreflightError("a design task writes the record; --record is for building from one")
+        record_path = self._resolve_record(record) if record else ""
         task = Task.create(request, base, wf.branch_prefix, wf.max_iterations, repo=self.primary,
                            kind="design" if design else "feature")
         task.base_overrides = bases
         task.dry_run = dry_run
+        task.record = record_path
         self.git.create_branch(task.branch, task.base_branch)
         self.state.save(task)
         self._emit(f"created task {task.id} on branch {task.branch}", task)
@@ -305,11 +311,14 @@ class Orchestrator:
         """The repository context for the architect or the design reviewer:
         every repository of the project, primary first. ``skip`` leaves out
         primary-repository files the caller sends on their own."""
+        # Naming the record's path makes it one of the files sent whole and first.
+        primary_request = f"{task.request} {task.record}" if task.record else task.request
         if len(self.repos) == 1:
-            return self._repo_context(task.request, self.repos[self.primary], skip)
+            return self._repo_context(primary_request, self.repos[self.primary], skip)
         return "\n\n".join(
             f"# Repository: {name}{' (primary)' if name == self.primary else ''}\n\n"
-            + self._repo_context(task.request, repo, skip if name == self.primary else None)
+            + (self._repo_context(primary_request, repo, skip) if name == self.primary
+               else self._repo_context(task.request, repo))
             for name, repo in self.repos.items())
 
     def _analyze(self, task: Task) -> None:
@@ -331,10 +340,11 @@ class Orchestrator:
         """The request, plus — in a design discussion — the current design and
         every round of the owner's feedback, so the architect revises rather
         than starting over."""
+        request = task.request + self._record_brief(task)
         if not task.design_rounds or not task.spec:
-            return task.request
+            return request
         rounds = "\n\n".join(f"### Round {r['round']}\n\n{r['feedback']}" for r in task.design_rounds)
-        return (f"{task.request}\n\n## Design under discussion (your previous specification)\n\n"
+        return (f"{request}\n\n## Design under discussion (your previous specification)\n\n"
                 f"{self._spec(task).to_markdown()}\n\n## The owner's feedback on it\n\n{rounds}\n\n"
                 "Produce a revised specification that addresses every point of the feedback. "
                 "Change only what the feedback asks for: where it names a section, change that "
@@ -429,8 +439,13 @@ class Orchestrator:
 
     def _implement(self, task: Task) -> None:
         fixing = task.state is TaskState.FIXING
+        request = task.request + (
+            f"\n\nThis builds a step of the record of decision `{task.record}`: read it. Build what "
+            "it decides; where the specification and the record differ, the record wins, and say so "
+            "in your summary. Record what you built in it the way the repository does."
+            if task.record else "")
         result = self.implementer.implement(
-            task.request, self._spec(task),
+            request, self._spec(task),
             # Set outside FIXING only after an attempt was cut off at its time limit.
             feedback=task.pending_feedback,
             session_id=task.claude_session_id,
@@ -582,6 +597,8 @@ class Orchestrator:
             return "\n".join(lines)
         spec = self._spec(task)
         lines = ["## Summary", "", spec.summary.strip(), "", "## Request", "", task.request.strip(), ""]
+        if task.record and repo_name == self.primary:
+            lines += [f"Builds a step of the record of decision `{task.record}`.", ""]
         others = [r.name for r in self._involved(task) if r.name != repo_name]
         if others:
             lines += ["## Same feature in other repositories", ""]
@@ -784,13 +801,48 @@ class Orchestrator:
             raise RuntimeError("task has no specification")
         return Spec(**task.spec)
 
-    @staticmethod
-    def _review_request(task: Task) -> str:
+    def _review_request(self, task: Task) -> str:
+        request = task.request
+        if task.record:
+            request += (f"\n\n## Record of decision: `{task.record}`\n\nThis change builds a step of "
+                        "the approved record below. A departure from one of its decisions is a high "
+                        "finding, unless the owner decided otherwise (see below). The record's own "
+                        "update (what was built) is part of the change.\n\n"
+                        + self.ws.read_file(task.record))
         if not task.owner_guidance:
-            return task.request
+            return request
         decisions = "\n".join(f"- {g}" for g in task.owner_guidance)
-        return (f"{task.request}\n\n## Owner decisions (override the specification where they differ)\n\n"
-                f"{decisions}\n\nDo not block on a point the owner has decided; review the rest as usual.")
+        return (f"{request}\n\n## Owner decisions (override the specification and the record where "
+                f"they differ)\n\n{decisions}\n\nDo not block on a point the owner has decided; "
+                "review the rest as usual.")
+
+    @staticmethod
+    def _record_brief(task: Task) -> str:
+        """The architect's brief when the feature builds a step of an approved record."""
+        if not task.record:
+            return ""
+        return (f"\n\n## Record of decision: `{task.record}`\n\n"
+                "This feature builds a step of an approved design record, given whole at the top of "
+                "the repository context. Its decisions are taken: specify the requested step as the "
+                "record decides it. Do not reopen, change or add decisions. Where the record is silent "
+                "on something the step needs, or contradicts the code, put it under open_questions "
+                "instead of deciding it. Every acceptance criterion names the decision it checks "
+                "(e.g. D12). List the record itself under files_to_change: what was built is "
+                "recorded in it the way the repository does (for example a \"Step … as built\" "
+                "section).")
+
+    def _resolve_record(self, name: str) -> str:
+        """A path in the primary repository, from a path or a file name without its extension."""
+        files = self.ws.all_files()
+        found = [f for f in files if f == name] or [f for f in files if Path(f).stem == name]
+        if not found:
+            elsewhere = [n for n, r in self.repos.items() if n != self.primary
+                         and any(f == name or Path(f).stem == name for f in r.ws.all_files())]
+            hint = f"; it is in {', '.join(elsewhere)}: lead there with --primary" if elsewhere else ""
+            raise PreflightError(f"record {name!r} not found in {self.primary}{hint}")
+        if len(found) > 1:
+            raise PreflightError(f"record {name!r} is ambiguous: {', '.join(found)}; give its path")
+        return found[0]
 
     def _checks_summary(self, task: Task) -> str:
         return self.state.read_artifact(task.id, ARTIFACTS["tests"]) or "(no checks recorded)"

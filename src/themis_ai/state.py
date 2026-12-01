@@ -174,6 +174,9 @@ class Task:
     # "feature" (code: design, build, test, review, VM) or "design" (the
     # document is the deliverable: draft, review, owner approval, delivery).
     kind: str = "feature"
+    # The record of decision a feature builds a step of (e.g. an approved EDR),
+    # a path in the primary repository; "" when the feature has none.
+    record: str = ""
     # A design task's documents (repository paths), as of the last review.
     documents: list[str] = field(default_factory=list)
     # Dry run: build, test and review on local branches only — nothing is

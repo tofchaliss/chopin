@@ -48,6 +48,7 @@ class FakeArchitect:
         self.requests: list[str] = []
         self.diffs: list[tuple[ReviewKind, str]] = []
         self.doc_reviews: list[dict] = []
+        self.review_requests: list[str] = []
 
     def design(self, request, repo_context):
         self.requests.append(request)
@@ -56,6 +57,7 @@ class FakeArchitect:
 
     def review(self, kind, request, spec, diff, checks):
         self.diffs.append((kind, diff))
+        self.review_requests.append(request)
         queue = self.reviews.get(kind, [])
         accepted = queue.pop(0) if queue else True
         findings = [] if accepted else [Finding("high", "not good enough", "feature.txt", "fix it")]
@@ -79,8 +81,10 @@ class FakeImplementer:
         self.root = root
         self.outputs = list(outputs)
         self.calls: list[dict] = []
+        self.requests: list[str] = []
 
     def implement(self, request, spec, *, feedback=None, session_id=None, extra_dirs=None, env=None):
+        self.requests.append(request)
         self.calls.append({"feedback": feedback, "session_id": session_id,
                            "extra_dirs": extra_dirs, "env": env})
         content = self.outputs.pop(0) if self.outputs else "done"
