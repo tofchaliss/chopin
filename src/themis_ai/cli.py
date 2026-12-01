@@ -5,7 +5,10 @@
     chopin status [TASK]                 state, metrics, pending approval
     chopin run "..." --dry-run           build, test and review on local branches only
     chopin run "..." --primary themis    lead in another repository of the project
+    chopin design "..." [--primary themis]  design only: Claude writes the document (e.g. an
+                                         EDR), OpenAI reviews it, you approve; no code
     chopin revise  [TASK] -m FEEDBACK    design discussion: architect redesigns with it
+                                         (design task: Claude revises the document)
     chopin approve [TASK] [-m COMMENT]   grant the pending approval, continue
     chopin reject  [TASK] [-m COMMENT]   deny the pending approval, continue
     chopin resume  [TASK] [-g GUIDANCE] [--accept]  continue after escalation / failure
@@ -27,6 +30,7 @@ import sys
 from pathlib import Path
 
 from .config import Repo, RuntimeConfig, load_project, resolve_state_dir
+from .agents.base import ReviewKind
 from .orchestrator import ARTIFACTS, Orchestrator, PreflightError
 from .state import StateManager, Task, TaskState
 
@@ -87,7 +91,7 @@ def render(task: Task, state: StateManager | None = None) -> str:
         return str(state.artifact_path(task.id, rel)) if state else f"artifacts/{task.id}/{rel}"
 
     lines = [
-        f"task:       {task.id}",
+        f"task:       {task.id}" + ("   (design only)" if task.kind == "design" else ""),
         f"request:    {task.request}",
         f"state:      {task.state.value}",
         f"branch:     {task.branch} (base {task.base_branch})"
@@ -103,6 +107,9 @@ def render(task: Task, state: StateManager | None = None) -> str:
         lines.append(f"artifacts:  {state.artifact_path(task.id, '')}")
     if task.spec:
         lines.append(f"design:     {artifact(ARTIFACTS['architecture'])}")
+    if task.documents:
+        lines.append(f"documents:  {', '.join(task.documents)} (on {task.branch})")
+        lines.append(f"review:     {artifact(ARTIFACTS[ReviewKind.DESIGN])}")
     if task.approval and task.approval.granted is None:
         lines.append(f"APPROVAL NEEDED: {task.approval.action} ({task.approval.reason})")
         lines.append("  -> chopin approve | chopin reject")
@@ -112,7 +119,11 @@ def render(task: Task, state: StateManager | None = None) -> str:
         lines.append(f"design rounds: {len(task.design_rounds)} (previous designs kept as "
                      "openai/architecture-rN.md)")
     if task.approval and task.approval.granted is None and task.approval.action == "approve_design":
-        lines.append(f"  -> read the design: cat {artifact(ARTIFACTS['architecture'])}")
+        if task.kind == "design":
+            lines.append(f"  -> read the documents on {task.branch}: "
+                         f"git diff {task.base_branch}...{task.branch}")
+        else:
+            lines.append(f"  -> read the design: cat {artifact(ARTIFACTS['architecture'])}")
         lines.append("  -> or discuss it: chopin revise -m \"<your feedback>\"")
     if task.state is TaskState.AWAITING_VM_VERIFICATION:
         lines.append(f"AWAITING VM VERIFICATION: follow {artifact(ARTIFACTS['vm'])}, "
@@ -153,6 +164,15 @@ def main(argv: list[str] | None = None) -> int:
                      help="local branches only: build, test and review, but never push, open a PR or wait for the VM")
     run.add_argument("--primary", metavar="REPO",
                      help="with -p: the repository this feature leads in (default: the project's first)")
+    design = sub.add_parser("design", help="start a design-only task: the document is the deliverable")
+    design.add_argument("request", nargs="+")
+    design.add_argument("--base", action="append", default=[], metavar="REPO=BRANCH",
+                        help="base branch for the repository the document lands in")
+    design.add_argument("--dry-run", action="store_true",
+                        help="local branch only: draft and review, but never push or open a PR")
+    design.add_argument("--primary", metavar="REPO",
+                        help="with -p: the repository the document lands in (default: the project's "
+                             "first); the others are context")
     for name in ("status", "approve", "reject", "revise", "resume", "abort", "verify", "reopen"):
         sp = sub.add_parser(name)
         sp.add_argument("task", nargs="?")
@@ -179,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         repos = load_repos(ws, args.config, args.project, getattr(args, "primary", None))
         bases = dict(b.split("=", 1) for b in getattr(args, "base", []))
         state = StateManager(resolve_state_dir(repos[0].cfg, repos[0].root))
-        if args.project is not None and args.cmd not in ("run", "history"):
+        if args.project is not None and args.cmd not in ("run", "design", "history"):
             # A task keeps the primary repository it was started with.
             try:
                 led = state.load(getattr(args, "task", None)).repo
@@ -199,8 +219,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         orch = build_orchestrator(repos)
         try:
-            if args.cmd == "run":
-                task = orch.start(" ".join(args.request), bases=bases, dry_run=args.dry_run)
+            if args.cmd in ("run", "design"):
+                task = orch.start(" ".join(args.request), bases=bases, dry_run=args.dry_run,
+                                  design=args.cmd == "design")
             elif args.cmd == "revise":
                 task = orch.revise(args.task, args.message)
             elif args.cmd == "verify":

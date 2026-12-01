@@ -24,9 +24,11 @@ lint:
   # Covered by `make check`; no separate lint step.
   command: []
 openai:
-  # Room for CLAUDE.md, PHASE3-STATUS, STACK, CONVENTIONS and the active
-  # OpenSpec changes (~300k characters, ~80k tokens).
-  context_budget_chars: 350000
+  # Room for the EDR a request names (sent whole and first; EDR-REBUILD-01 is
+  # ~135k characters), the file tree, CLAUDE.md, STACK, CONVENTIONS, the
+  # active OpenSpec changes and PHASE3-STATUS (~410k characters together):
+  # ~550k characters, ~150k tokens.
+  context_budget_chars: 600000
 workflow:
   base_branch: main
   branch_prefix: agent/

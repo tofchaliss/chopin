@@ -47,6 +47,7 @@ class FakeArchitect:
         self.contexts: list[str] = []
         self.requests: list[str] = []
         self.diffs: list[tuple[ReviewKind, str]] = []
+        self.doc_reviews: list[dict] = []
 
     def design(self, request, repo_context):
         self.requests.append(request)
@@ -59,6 +60,16 @@ class FakeArchitect:
         accepted = queue.pop(0) if queue else True
         findings = [] if accepted else [Finding("high", "not good enough", "feature.txt", "fix it")]
         return Review(kind, accepted, "ok" if accepted else "rejected", findings, Usage(10, 5))
+
+    def review_document(self, request, documents, diff, repo_context):
+        self.doc_reviews.append({"request": request, "documents": documents, "diff": diff,
+                                 "context": repo_context})
+        queue = self.reviews.get(ReviewKind.DESIGN, [])
+        accepted = queue.pop(0) if queue else True
+        findings = [] if accepted else [Finding("high", "D3 is wrong about today", "docs/edr.md § D3",
+                                                "measure it")]
+        return Review(ReviewKind.DESIGN, accepted, "ok" if accepted else "rejected", findings,
+                      Usage(10, 5))
 
 
 class FakeImplementer:
@@ -80,6 +91,26 @@ class FakeImplementer:
             return ImplementationResult(False, "Claude Code timed out after 1s", timed_out=True)
         (self.root / "feature.txt").write_text(content + "\n")
         return ImplementationResult(True, f"wrote {content}", session_id="sess-1", usage=Usage(cost_usd=0.5))
+
+
+class FakeAuthor:
+    """Scripted Claude side of a design task: each call writes the next {path: text}."""
+
+    def __init__(self, root: Path, drafts: list[dict[str, str] | None]):
+        self.root = root
+        self.drafts = list(drafts)
+        self.calls: list[dict] = []
+
+    def write_document(self, request, *, feedback=None, session_id=None, env=None):
+        self.calls.append({"feedback": feedback, "session_id": session_id})
+        files = self.drafts.pop(0) if self.drafts else {"docs/edr.md": "# EDR\n\nfinal\n"}
+        if files is None:
+            return ImplementationResult(False, "boom")
+        for rel, text in files.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text(text)
+        return ImplementationResult(True, f"wrote {', '.join(files)}", session_id="sess-d",
+                                    usage=Usage(cost_usd=0.2))
 
 
 @pytest.fixture

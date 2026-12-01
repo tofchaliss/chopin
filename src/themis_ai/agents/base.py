@@ -19,6 +19,8 @@ class ReviewKind(str, Enum):
     CODE = "code"
     SECURITY = "security"
     FINAL = "final"
+    # A design document, before any code exists (design tasks).
+    DESIGN = "design"
 
 
 @dataclass
@@ -117,6 +119,9 @@ class ArchitectReviewer(Protocol):
     def review(self, kind: ReviewKind, request: str, spec: Spec, diff: str,
                checks: str) -> Review: ...
 
+    def review_document(self, request: str, documents: str, diff: str,
+                        repo_context: str) -> Review: ...
+
 
 class Implementer(Protocol):
     """Claude Code side: implementation, tests, fixes, documentation."""
@@ -124,3 +129,7 @@ class Implementer(Protocol):
     def implement(self, request: str, spec: Spec, *, feedback: str | None = None,
                   session_id: str | None = None, extra_dirs: list[Path] | None = None,
                   env: dict[str, str] | None = None) -> ImplementationResult: ...
+
+    def write_document(self, request: str, *, feedback: str | None = None,
+                       session_id: str | None = None,
+                       env: dict[str, str] | None = None) -> ImplementationResult: ...

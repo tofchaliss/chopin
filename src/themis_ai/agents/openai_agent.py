@@ -105,6 +105,23 @@ class OpenAIArchitectReviewer:
             usage=usage,
         )
 
+    def review_document(self, request: str, documents: str, diff: str,
+                        repo_context: str) -> Review:
+        data, usage = self._call(
+            self._role(prompts.DESIGN_REVIEW),
+            f"## Request\n\n{request}\n\n## The documents as they stand\n\n{documents}\n\n"
+            f"## What this task changed\n\n```diff\n{_truncate(diff, self.cfg.diff_budget_chars)}\n```"
+            f"\n\n## Repository context\n\n{repo_context}",
+            "design_review", REVIEW_SCHEMA,
+        )
+        return Review(
+            kind=ReviewKind.DESIGN,
+            accepted=data["verdict"] == "accept",
+            summary=data["summary"],
+            findings=[Finding(**f) for f in data["findings"]],
+            usage=usage,
+        )
+
     def _call(self, instructions: str, content: str, name: str,
               schema: dict[str, Any]) -> tuple[dict[str, Any], Usage]:
         resp = self.client.responses.create(

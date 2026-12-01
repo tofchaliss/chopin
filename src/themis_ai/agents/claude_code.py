@@ -42,12 +42,13 @@ class ClaudeCodeImplementer:
         self.mcp_config = mcp_config
 
     def build_command(self, prompt: str, session_id: str | None,
-                      extra_dirs: list[Path] | None = None) -> list[str]:
+                      extra_dirs: list[Path] | None = None,
+                      role: str = prompts.IMPLEMENTER) -> list[str]:
         cmd = [
             self.cfg.binary, "-p", prompt,
             "--output-format", "json",
             "--permission-mode", self.cfg.permission_mode,
-            "--append-system-prompt", prompts.with_principles(prompts.IMPLEMENTER, self.principles),
+            "--append-system-prompt", prompts.with_principles(role, self.principles),
         ]
         if self.cfg.allowed_tools:
             cmd += ["--allowedTools", *self.cfg.allowed_tools]
@@ -81,9 +82,21 @@ class ClaudeCodeImplementer:
             prompt += ("\n\n## Repositories in this feature\n\nThe working directory is the primary "
                        "repository. Also change, where the specification says so:\n"
                        + "\n".join(f"- {d}" for d in extra_dirs) + "\n")
+        return self._run(self.build_command(prompt, session_id, extra_dirs), env)
+
+    def write_document(self, request: str, *, feedback: str | None = None,
+                       session_id: str | None = None,
+                       env: dict[str, str] | None = None) -> ImplementationResult:
+        if feedback:
+            prompt = ("Revise the design document of this task. Address the feedback below and "
+                      f"summarise what you changed.\n\n## Task\n\n{request}\n\n## Feedback\n\n{feedback}")
+        else:
+            prompt = f"Write the design document this task asks for, in this repository.\n\n## Task\n\n{request}"
+        return self._run(self.build_command(prompt, session_id, role=prompts.DOCUMENT_WRITER), env)
+
+    def _run(self, cmd: list[str], env: dict[str, str] | None) -> ImplementationResult:
         try:
-            proc = self.runner(self.build_command(prompt, session_id, extra_dirs), self.workspace,
-                               self.cfg.timeout_seconds, env or {})
+            proc = self.runner(cmd, self.workspace, self.cfg.timeout_seconds, env or {})
         except subprocess.TimeoutExpired:
             return ImplementationResult(False, f"Claude Code timed out after {self.cfg.timeout_seconds}s",
                                         timed_out=True)

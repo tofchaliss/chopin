@@ -72,13 +72,18 @@ class Workspace:
 
     def list_files(self, pattern: str = "**/*", *, limit: int = 2000, actor: str = "orchestrator") -> list[str]:
         """Tracked + untracked (non-ignored) files, filtered by glob."""
+        files = [f for f in self.all_files(actor=actor)
+                 if pattern in ("**/*", "*") or glob_match(f, pattern)]
+        return files[:limit]
+
+    def all_files(self, *, actor: str = "orchestrator") -> list[str]:
+        """Every tracked + untracked (non-ignored) file, sorted, without a limit."""
         self.guard.enforce("list_files", actor=actor)
         out = subprocess.run(
             ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
             cwd=self.root, capture_output=True, text=True,
         ).stdout.splitlines()
-        files = sorted({f for f in out if pattern in ("**/*", "*") or glob_match(f, pattern)})
-        return files[:limit]
+        return sorted(set(out))
 
     def search_code(self, query: str, *, glob: str | None = None, limit: int = 200,
                     actor: str = "orchestrator") -> list[str]:
