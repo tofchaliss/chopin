@@ -185,3 +185,17 @@ def test_cli_design_and_status(repo, config, monkeypatch, tmp_path, capsys):
     assert "git diff main...agent/" in out
     assert cli.main(["-c", str(cfg), "-w", str(repo), "--json", "approve"]) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "COMPLETED"
+
+
+def test_a_document_too_large_to_send_whole_is_reviewed_by_its_diff(design, repo, config):
+    config.openai.input_budget_chars = 2_000
+    orch, architect, _ = design(drafts=[{"docs/edr.md": "# EDR\n\nD48\n",
+                                         "docs/BACKLOG.md": "- item\n" * 300 + "- REBUILD D48\n"}])
+    orch.start("Add D48 to EDR-X-01", design=True)
+    review = architect.doc_reviews[0]
+    assert "### docs/edr.md\n\n# EDR\n\nD48" in review["documents"]
+    assert "### docs/BACKLOG.md" not in review["documents"]
+    assert "review their changes in the diff: `docs/BACKLOG.md` (2114 bytes)" in review["documents"]
+    assert "+- REBUILD D48" in review["diff"]
+    total = sum(len(review[k]) for k in ("request", "documents", "context")) + len(review["diff"])
+    assert total <= config.openai.input_budget_chars + 20_000

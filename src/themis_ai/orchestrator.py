@@ -307,19 +307,28 @@ class Orchestrator:
         return task
 
     # ------------------------------------------------------------- handlers
-    def _context(self, task: Task, skip: set[str] | None = None) -> str:
+    def _context(self, task: Task, skip: set[str] | None = None, budget: int | None = None) -> str:
         """The repository context for the architect or the design reviewer:
-        every repository of the project, primary first. ``skip`` leaves out
-        primary-repository files the caller sends on their own."""
+        every repository of the project, primary first, within ``budget``
+        characters altogether (default: the whole input budget). ``skip``
+        leaves out primary-repository files the caller sends on their own."""
+        left = self.cfg.openai.input_budget_chars if budget is None else budget
         # Naming the record's path makes it one of the files sent whole and first.
         primary_request = f"{task.request} {task.record}" if task.record else task.request
         if len(self.repos) == 1:
-            return self._repo_context(primary_request, self.repos[self.primary], skip)
-        return "\n\n".join(
-            f"# Repository: {name}{' (primary)' if name == self.primary else ''}\n\n"
-            + (self._repo_context(primary_request, repo, skip) if name == self.primary
-               else self._repo_context(task.request, repo))
-            for name, repo in self.repos.items())
+            return self._repo_context(primary_request, self.repos[self.primary], skip, left)
+        parts = []
+        for name, repo in self.repos.items():
+            heading = f"# Repository: {name}{' (primary)' if name == self.primary else ''}\n\n"
+            if left <= len(heading):
+                parts.append(heading + "(left out: the input budget is spent)")
+                continue
+            body = (self._repo_context(primary_request, repo, skip, left - len(heading))
+                    if name == self.primary else self._repo_context(task.request, repo, None,
+                                                                    left - len(heading)))
+            parts.append(heading + body)
+            left -= len(heading) + len(body)
+        return "\n\n".join(parts)
 
     def _analyze(self, task: Task) -> None:
         context = self._context(task)
@@ -402,11 +411,29 @@ class Orchestrator:
                             + "\n".join(f"- {f}" for f in outside), f"{len(outside)} non-document change(s)")
             return
         task.documents = [f for f in changed if (self.root / f).exists()]
-        documents = "\n\n".join(f"### {f}\n\n{self.ws.read_file(f)}" for f in task.documents) \
+        oa = self.cfg.openai
+        diff = self.git.diff(task.base_branch)
+        # Documents go whole, smallest first, in up to half the input budget; a
+        # larger one (e.g. a backlog of 750k characters) is reviewed by its diff.
+        texts = {f: self.ws.read_file(f) for f in task.documents}
+        whole, by_diff, used = [], [], 0
+        for f in sorted(task.documents, key=lambda f: len(texts[f])):
+            if used + len(texts[f]) <= oa.input_budget_chars // 2:
+                whole.append(f)
+                used += len(texts[f])
+            else:
+                by_diff.append(f)
+        documents = "\n\n".join(f"### {f}\n\n{texts[f]}" for f in whole) \
             or "(the task only deleted documents)"
-        context = self._context(task, skip=set(task.documents))
-        review = self.architect.review_document(self._review_request(task), documents,
-                                                self.git.diff(task.base_branch), context)
+        if by_diff:
+            documents += ("\n\nToo large to send whole; review their changes in the diff: "
+                          + ", ".join(f"`{f}` ({(self.root / f).stat().st_size} bytes)" for f in by_diff))
+        request = self._review_request(task)
+        # The context gets what the documents, the diff and the request leave.
+        left = (oa.input_budget_chars - len(documents) - min(len(diff), oa.diff_budget_chars)
+                - len(request) - 20_000)
+        context = self._context(task, skip=set(task.documents), budget=max(left, 0))
+        review = self.architect.review_document(request, documents, diff, context)
         self._account(task, review.usage, "openai")
         self._write_artifact(task, ReviewKind.DESIGN, review.to_markdown())
         self.state.record_decision(task, "design-review", {
@@ -882,12 +909,14 @@ class Orchestrator:
             raise RuntimeError(f"task {task.id} is not awaiting VM verification (state {task.state.value})")
         return task
 
-    def _repo_context(self, request: str, repo: RepoCtx, skip: set[str] | None = None) -> str:
+    def _repo_context(self, request: str, repo: RepoCtx, skip: set[str] | None = None,
+                      budget: int | None = None) -> str:
         """Deterministic context bundle for the architect and the design reviewer,
         in priority order: the files the request names (whole), the tree, hits
         for identifiers mentioned in the request (e.g. KN-MODULE-4), then the
         configured documents."""
-        budget = repo.cfg.openai.context_budget_chars
+        own = repo.cfg.openai.context_budget_chars
+        budget = own if budget is None else min(own, budget)
         parts: list[str] = []
         files = repo.ws.all_files()
         ids = set(re.findall(r"\b[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+\b", request))
