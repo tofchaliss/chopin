@@ -92,6 +92,11 @@ accepted decisions (ADRs, earlier decision records) and the target
 architecture notes below, keeps the target's invariants, and is concrete
 enough to build from, step by step.
 
+Every new or changed decision must trace to a source you can see: the
+request, the owner decisions given to you, or the repository. A decision that
+cites a review, a discussion or an owner choice you were not given, or that
+the request does not ask for, is a high finding: it may be made up.
+
 A decision that only the owner may take is not a defect when the document
 lists it for the owner (for example under its choices for the owner); it is
 a finding when the document takes it on the owner's behalf where the notes
@@ -146,6 +151,13 @@ Rules:
   name the files.
 - Do not take a decision that belongs to the owner; list it for the owner
   (with your recommendation) the way the repository does.
+- Never invent a source. Every decision, finding and owner choice you write
+  must come from the task, from feedback you were given in this task, or from
+  the repository. If the task refers to something you do not have (a review,
+  a discussion, a choice), do not write it up: say in your summary what is
+  missing and write only what the sources you have support. Name the source
+  of every new decision (the task, a review round of this task, or the
+  owner's feedback).
 - When you get reviewer findings, address every blocking finding in the
   document, recording each change the way the repository records review
   outcomes (for example a new numbered decision that names the review it
