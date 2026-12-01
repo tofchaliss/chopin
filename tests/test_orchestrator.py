@@ -5,10 +5,10 @@ import json
 import pytest
 
 from themis_ai.agents.base import ReviewKind
-from themis_ai.orchestrator import PreflightError
+from themis_ai.orchestrator import Orchestrator, PreflightError
 from themis_ai.state import TaskState
 
-from .conftest import FakeArchitect, git, make_spec
+from .conftest import FakeArchitect, FakeImplementer, git, make_spec
 
 
 def states(task):
@@ -248,3 +248,23 @@ def test_preflight_rejects_state_dir_inside_workspace(build, repo, config):
     orch, _, _ = build()
     with pytest.raises(PreflightError, match="inside the workspace"):
         orch.start("Implement it")
+
+
+def test_files_named_in_the_request_reach_the_architect_whole_and_first(repo, config):
+    decisions = repo / "docs" / "decisions"
+    decisions.mkdir(parents=True)
+    (decisions / "EDR-REBUILD-01.md").write_text("# EDR-REBUILD-01\n\nD1 Themis decides.\n")
+    (decisions / "EDR-OTHER-01.md").write_text("# EDR-OTHER-01\n\nnot asked for\n")
+    (repo / "notes.md").write_text("named by its path\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "docs")
+    config.workflow.context_globs = ["README.md"]
+    architect = FakeArchitect()
+    orch = Orchestrator(repo, config, architect, FakeImplementer(repo, ["done"]))
+    orch.start("Build step R2 of EDR-REBUILD-01, see `notes.md`.")
+    ctx = architect.contexts[0]
+    assert "### docs/decisions/EDR-REBUILD-01.md (named in the request)\n\n# EDR-REBUILD-01\n\nD1" in ctx
+    assert "### notes.md (named in the request)\n\nnamed by its path" in ctx
+    assert "not asked for" not in ctx
+    # Named files come before the tree and the configured documents.
+    assert ctx.index("D1 Themis decides") < ctx.index("### File tree") < ctx.index("### README.md")

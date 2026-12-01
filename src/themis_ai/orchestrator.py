@@ -700,19 +700,23 @@ class Orchestrator:
         return task
 
     def _repo_context(self, request: str, repo: RepoCtx) -> str:
-        """Deterministic context bundle for the architect: tree, docs, and hits
-        for identifiers mentioned in the request (e.g. KN-MODULE-4)."""
+        """Deterministic context bundle for the architect and the design reviewer,
+        in priority order: the files the request names (whole), the tree, hits
+        for identifiers mentioned in the request (e.g. KN-MODULE-4), then the
+        configured documents."""
         budget = repo.cfg.openai.context_budget_chars
         parts: list[str] = []
-        files = repo.ws.list_files()
-        parts.append("### File tree\n\n" + "\n".join(files[:1500]))
+        files = repo.ws.all_files()
         ids = set(re.findall(r"\b[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+\b", request))
         # CamelCase identifiers (SbomParser, handleGetProduct), not SHOUTING words.
         ids |= set(re.findall(r"\b[A-Za-z_]*[a-z][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*\b", request))
+        seen = set(_named_files(request, ids, files))
+        for f in sorted(seen):
+            parts.append(f"### {f} (named in the request)\n\n{repo.ws.read_file(f)}")
+        parts.append("### File tree\n\n" + "\n".join(files[:1500]))
         for ident in sorted(ids):
             hits = repo.ws.search_code(ident, limit=50)
             parts.append(f"### References to `{ident}`\n\n" + ("\n".join(hits) or "(no matches in repository)"))
-        seen: set[str] = set()
         for pattern in repo.cfg.workflow.context_globs:
             for f in repo.ws.list_files(pattern):
                 if f in seen:
@@ -727,6 +731,13 @@ class Orchestrator:
             out.append(p)
             used += len(p)
         return "\n\n".join(out)
+
+
+def _named_files(request: str, ids: set[str], files: list[str]) -> list[str]:
+    """Repository files the request names: by path (``docs/x/EDR-REBUILD-01.md``)
+    or by a file name without its extension (``EDR-REBUILD-01``)."""
+    words = {w.strip("`'\"()[],.;:") for w in request.split()}
+    return [f for f in files if f in words or Path(f).stem in ids]
 
 
 def _go_version(go_mod: Path) -> str:

@@ -203,6 +203,11 @@ with `-c`, so target repos carry no orchestrator files. Without `-c`, `<workspac
 [`config/themis-ai.example.yaml`](config/themis-ai.example.yaml).
 `THEMIS_AI_OPENAI_MODEL` overrides the OpenAI model.
 
+The architect's context is, in order: every file the request names, whole (by path, or by
+its name without the extension, so `chopin run "build step R2 of EDR-REBUILD-01"` sends
+`docs/engineering/decisions/EDR-REBUILD-01.md`), the file tree, the repository's lines for
+identifiers in the request, then `workflow.context_globs`, up to `openai.context_budget_chars`.
+
 ## MCP server
 
 ```bash
