@@ -147,7 +147,8 @@ $CHOPIN run "..." --dry-run                       # local branches only: build, 
 $CHOPIN run "..." --primary themis                # lead in Themis (a Themis-only milestone)
 $CHOPIN design "Write EDR-REBUILD-02: ..." --primary themis   # design only: the EDR is the deliverable
 $CHOPIN run "step R7: ..." --record EDR-REBUILD-01 --primary themis   # build one step of an approved EDR
-$CHOPIN design "Add D48 to EDR-REBUILD-01 from the review of D47" --primary themis
+$CHOPIN design "Next review round of revision 3; take in the findings as revision 4" \
+        --record EDR-PSIRT-02 --primary themis        # review an existing record first, then revise
 $CHOPIN revise -m "feedback on the design"        # design discussion: the architect redesigns; repeat
 $CHOPIN approve -m "spec looks right"             # design approval (every feature), push approval
 $CHOPIN resume -g "keep the change inside L4"     # after an escalation or failure
@@ -202,6 +203,12 @@ several independent reviews, each turning into new numbered decisions, before st
 - **Escalation** works as for features: after `max_iterations` rejected rounds, `chopin resume
   -g "..."` records an owner decision every later review sees, and `chopin resume --accept`
   takes the last findings as they are and goes to your approval.
+
+**An existing record** (`--record EDR-PSIRT-02`) starts the other way round: the reviewer reads
+the record as it stands first, and Claude takes in its findings as the next revision. This is the
+round the owner used to run by hand (paste the record into ChatGPT, paste its review into
+Claude). If the reviewer accepts the record unchanged, your approval closes the task with nothing
+to deliver.
 
 With `-p`, the document lands in the primary repository (`--primary themis` for a Themis EDR); the
 other repositories are context for the reviewer. The files the request names are sent whole: name

@@ -9,6 +9,8 @@
                                          the architect specifies, it does not redesign
     chopin design "..." [--primary themis]  design only: Claude writes the document (e.g. an
                                          EDR), OpenAI reviews it, you approve; no code
+    chopin design "..." --record EDR-PSIRT-02   the next review round of an existing record:
+                                         OpenAI reviews it first, Claude revises it
     chopin revise  [TASK] -m FEEDBACK    design discussion: architect redesigns with it
                                          (design task: Claude revises the document)
     chopin approve [TASK] [-m COMMENT]   grant the pending approval, continue
@@ -177,6 +179,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="base branch for the repository the document lands in")
     design.add_argument("--dry-run", action="store_true",
                         help="local branch only: draft and review, but never push or open a PR")
+    design.add_argument("--record", metavar="DOC",
+                        help="an existing record to revise (path, or name without extension): the "
+                             "reviewer reads it first, as it stands, and Claude takes in the findings")
     design.add_argument("--primary", metavar="REPO",
                         help="with -p: the repository the document lands in (default: the project's "
                              "first); the others are context")

@@ -77,8 +77,6 @@ def test_record_must_resolve_to_one_file_in_the_primary(recorded, build):
         orch.start("x", record="EDR-REBUILD-01")
     with pytest.raises(PreflightError, match="not found in themis$|not found"):
         orch.start("x", record="EDR-NOPE-01")
-    with pytest.raises(PreflightError, match="design task writes the record"):
-        orch.start("x", record="old/EDR-REBUILD-01.md", design=True)
 
 
 def test_a_record_in_another_repository_says_where_to_lead(tmp_path):

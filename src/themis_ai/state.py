@@ -59,7 +59,8 @@ TERMINAL_STATES = {TaskState.COMPLETED, TaskState.REJECTED, TaskState.ABORTED}
 _CONTROL = {TaskState.AWAITING_APPROVAL, TaskState.ESCALATED, TaskState.FAILED, TaskState.ABORTED}
 
 TRANSITIONS: dict[TaskState, set[TaskState]] = {
-    TaskState.NEW: {TaskState.ANALYZING, TaskState.DRAFTING},
+    # A design task on an existing record starts with the review of it as it stands.
+    TaskState.NEW: {TaskState.ANALYZING, TaskState.DRAFTING, TaskState.DOC_REVIEW},
     TaskState.ANALYZING: {TaskState.DESIGN_READY},
     # A design task's DESIGN_READY is the reviewed document: approved, it is delivered.
     TaskState.DESIGN_READY: {TaskState.IMPLEMENTING, TaskState.APPROVED, TaskState.REJECTED},
@@ -174,8 +175,9 @@ class Task:
     # "feature" (code: design, build, test, review, VM) or "design" (the
     # document is the deliverable: draft, review, owner approval, delivery).
     kind: str = "feature"
-    # The record of decision a feature builds a step of (e.g. an approved EDR),
-    # a path in the primary repository; "" when the feature has none.
+    # The record of decision (e.g. an EDR), a path in the primary repository:
+    # the one a feature builds a step of, or the one a design task revises;
+    # "" when there is none.
     record: str = ""
     # A design task's documents (repository paths), as of the last review.
     documents: list[str] = field(default_factory=list)
