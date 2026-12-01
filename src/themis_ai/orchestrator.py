@@ -17,6 +17,14 @@ crash, a human approval, or an escalation.
                                                      │
                                   APPROVED → COMMITTED → COMPLETED
 
+A design task (``chopin design``) delivers a document instead of code:
+
+    NEW → DRAFTING → DOC_REVIEW ── reject ──▶ DRAFTING
+                         │
+                    DESIGN_READY (owner: approve | reject | revise → DRAFTING)
+                         │
+               APPROVED → COMMITTED → COMPLETED
+
 A fix cycle past the task's iteration budget (or its cost budget) escalates
 to a human instead of looping forever.
 """
@@ -33,7 +41,7 @@ from .config import Repo, RuntimeConfig, resolve_state_dir
 from .gitops import GitError, LocalGit, compare_url
 from .guardrails import ApprovalRequired, GuardrailViolation, Guardrails
 from .state import PendingApproval, RepoWork, StateManager, Task, TaskState, _now
-from .workspace import Workspace
+from .workspace import Workspace, glob_match
 
 # Agent artifacts, relative to <state dir>/artifacts/<task id>/. They are kept
 # outside the target repository: the target only ever receives code.
@@ -42,6 +50,7 @@ ARTIFACTS = {
     ReviewKind.CODE: "openai/review.md",
     ReviewKind.SECURITY: "openai/security.md",
     ReviewKind.FINAL: "openai/final-review.md",
+    ReviewKind.DESIGN: "openai/design-review.md",
     "implementation": "claude/implementation.md",
     "tests": "claude/test-results.md",
     "vm": "vm-checklist.md",
@@ -98,11 +107,13 @@ class Orchestrator:
 
     # ------------------------------------------------------------------ API
     def start(self, request: str, bases: dict[str, str] | None = None, *,
-              dry_run: bool = False) -> Task:
+              dry_run: bool = False, design: bool = False) -> Task:
         """Task planner entry point: create a task on its own branch and run it.
 
         ``bases`` overrides the base branch per repository name (e.g. Themis work
-        that builds on an integration branch instead of main).
+        that builds on an integration branch instead of main). ``design`` makes
+        it a design task: the deliverable is a document in the primary
+        repository, the others are context.
         """
         bases = dict(bases or {})
         unknown = set(bases) - set(self.repos)
@@ -111,7 +122,8 @@ class Orchestrator:
         wf = self.cfg.workflow
         base = bases.pop(self.primary, wf.base_branch)
         self._preflight(base)
-        task = Task.create(request, base, wf.branch_prefix, wf.max_iterations, repo=self.primary)
+        task = Task.create(request, base, wf.branch_prefix, wf.max_iterations, repo=self.primary,
+                           kind="design" if design else "feature")
         task.base_overrides = bases
         task.dry_run = dry_run
         self.git.create_branch(task.branch, task.base_branch)
@@ -126,6 +138,17 @@ class Orchestrator:
             # The owner read the review that escalated and accepts its remaining findings:
             # no fix round, the task moves on to the next gate.
             review = TaskState(task.transitions[-1].from_state) if task.transitions else None
+            if review is TaskState.DOC_REVIEW:
+                if guidance:
+                    task.owner_guidance.append(guidance)
+                self.state.record_decision(task, "owner-accepted-findings", {
+                    "review": review.value, "guidance": guidance})
+                self.state.audit({"type": "findings_accepted", "task": task.id,
+                                  "review": review.value})
+                task.pending_feedback = None
+                task.transition(TaskState.DESIGN_READY, "owner accepted the remaining design findings")
+                self.state.save(task)
+                return self.advance(task)
             if review not in REVIEW_STATE:
                 raise RuntimeError(f"task {task.id} did not escalate from a review; "
                                    "nothing to accept (use resume -g instead)")
@@ -145,7 +168,7 @@ class Orchestrator:
             if guidance:
                 task.owner_guidance.append(guidance)
                 task.pending_feedback = f"{task.pending_feedback or ''}\n\n## Guidance from the owner\n\n{guidance}"
-            task.transition(TaskState.FIXING, "resumed by owner after escalation")
+            task.transition(self._rework_state(task), "resumed by owner after escalation")
         elif task.state is TaskState.FAILED and task.resume_state:
             task.transition(task.resume_state, "retry after failure")
             task.last_error = None
@@ -182,11 +205,18 @@ class Orchestrator:
         task.design_rounds.append(entry)
         self.state.record_decision(task, "design-revision", entry)
         self.state.audit({"type": "design_revision", "task": task.id, "round": round_no, "by": by})
+        task.approval = None
+        if task.kind == "design":
+            # The document is in the branch: Claude revises it and the reviewer reads it again.
+            task.pending_feedback = f"## The owner's feedback on the document\n\n{feedback}"
+            task.iteration_budget = task.metrics.iterations + self.cfg.workflow.max_iterations
+            task.transition(TaskState.DRAFTING, f"revision {round_no} requested by {by}")
+            self.state.save(task)
+            return self.advance(task)
         # Keep every proposed design; the architect then writes the next one.
         prior = self.state.read_artifact(task.id, ARTIFACTS["architecture"])
         if prior:
             self.state.write_artifact(task.id, f"openai/architecture-r{round_no - 1}.md", prior)
-        task.approval = None
         task.transition(TaskState.ANALYZING, f"design revision {round_no} requested by {by}")
         self.state.save(task)
         return self.advance(task)
@@ -239,7 +269,10 @@ class Orchestrator:
     # ------------------------------------------------------- workflow engine
     def advance(self, task: Task) -> Task:
         handlers: dict[TaskState, Callable[[Task], None]] = {
-            TaskState.NEW: lambda t: t.transition(TaskState.ANALYZING),
+            TaskState.NEW: lambda t: t.transition(
+                TaskState.DRAFTING if t.kind == "design" else TaskState.ANALYZING),
+            TaskState.DRAFTING: self._draft,
+            TaskState.DOC_REVIEW: self._doc_review,
             TaskState.ANALYZING: self._analyze,
             TaskState.DESIGN_READY: self._design_gate,
             TaskState.IMPLEMENTING: self._implement,
@@ -268,13 +301,19 @@ class Orchestrator:
         return task
 
     # ------------------------------------------------------------- handlers
-    def _analyze(self, task: Task) -> None:
+    def _context(self, task: Task, skip: set[str] | None = None) -> str:
+        """The repository context for the architect or the design reviewer:
+        every repository of the project, primary first. ``skip`` leaves out
+        primary-repository files the caller sends on their own."""
         if len(self.repos) == 1:
-            context = self._repo_context(task.request, self.repos[self.primary])
-        else:
-            context = "\n\n".join(
-                f"# Repository: {name}{' (primary)' if name == self.primary else ''}\n\n"
-                + self._repo_context(task.request, repo) for name, repo in self.repos.items())
+            return self._repo_context(task.request, self.repos[self.primary], skip)
+        return "\n\n".join(
+            f"# Repository: {name}{' (primary)' if name == self.primary else ''}\n\n"
+            + self._repo_context(task.request, repo, skip if name == self.primary else None)
+            for name, repo in self.repos.items())
+
+    def _analyze(self, task: Task) -> None:
+        context = self._context(task)
         spec = self.architect.design(self._design_request(task), context)
         self._account(task, spec.usage, "openai")
         unknown = [r for r in spec.repositories if r not in self.repos]
@@ -304,6 +343,9 @@ class Orchestrator:
                 "Where you disagree, keep your position and say why under risks.")
 
     def _design_gate(self, task: Task) -> None:
+        if task.kind == "design":
+            self._document_gate(task)
+            return
         wf = self.cfg.workflow
         needs_owner = wf.require_design_approval or (
             wf.pause_on_open_questions and bool(self._spec(task).open_questions))
@@ -317,6 +359,73 @@ class Orchestrator:
                 return
         self._open_secondary_branches(task)
         task.transition(TaskState.IMPLEMENTING)
+
+    # ---------------------------------------------------------- design tasks
+    def _draft(self, task: Task) -> None:
+        revising = task.pending_feedback is not None
+        result = self.implementer.write_document(
+            task.request, feedback=task.pending_feedback, session_id=task.claude_session_id,
+            env=self._run_env(task) or None)
+        self._account(task, result.usage, "claude")
+        if result.session_id:
+            task.claude_session_id = result.session_id
+        heading = f"Revision {task.metrics.iterations}" if revising else "First draft"
+        self._append_artifact(task, "implementation", f"## {heading}\n\n{result.summary}\n")
+        if not result.ok:
+            raise RuntimeError(f"design author failed: {result.summary[:500]}")
+        label = f"revise {task.metrics.iterations}" if revising else "draft"
+        self._commit_all(task, f"wip({task.id}): {label}\n\n{task.request}", actor="claude")
+        task.pending_feedback = None
+        task.transition(TaskState.DOC_REVIEW, label)
+
+    def _doc_review(self, task: Task) -> None:
+        changed = self.git.changed_files(task.base_branch)
+        if not changed:
+            self._to_fixing(task, "No document was written: nothing changed relative to "
+                                  f"{task.base_branch}. Write the document the task asks for.", "empty diff")
+            return
+        outside = [f for f in changed
+                   if not any(glob_match(f, g) for g in self.cfg.workflow.design_paths)]
+        if outside:
+            self._to_fixing(task, "This is a design task: change only design documents "
+                                  f"({', '.join(self.cfg.workflow.design_paths)}). Undo your changes to:\n"
+                            + "\n".join(f"- {f}" for f in outside), f"{len(outside)} non-document change(s)")
+            return
+        task.documents = [f for f in changed if (self.root / f).exists()]
+        documents = "\n\n".join(f"### {f}\n\n{self.ws.read_file(f)}" for f in task.documents) \
+            or "(the task only deleted documents)"
+        context = self._context(task, skip=set(task.documents))
+        review = self.architect.review_document(self._review_request(task), documents,
+                                                self.git.diff(task.base_branch), context)
+        self._account(task, review.usage, "openai")
+        self._write_artifact(task, ReviewKind.DESIGN, review.to_markdown())
+        self.state.record_decision(task, "design-review", {
+            "accepted": review.accepted, "summary": review.summary,
+            "findings": [asdict(f) for f in review.findings]})
+        blocking = review.blocking(self.cfg.workflow.block_on_severity)
+        if not review.accepted or blocking:
+            self._to_fixing(task, self._review_feedback(review, blocking),
+                            f"design review rejected ({len(blocking)} blocking)")
+            return
+        task.transition(TaskState.DESIGN_READY, "design review accepted")
+
+    def _document_gate(self, task: Task) -> None:
+        """The owner reads every reviewed document; approving it also delivers it."""
+        status = self._approval_status(task, "approve_design")
+        if status is None:
+            delivery = ("commit it on the local branch" if task.dry_run else
+                        {"commit": "commit it on the branch", "merge": f"merge it into {task.base_branch}",
+                         "push": "push the branch" + (" and open the PR" if self.cfg.workflow.pull_request
+                                                      else "")}.get(self.cfg.workflow.delivery, "deliver it"))
+            self._request_approval(task, "approve_design",
+                                   f"the reviewer accepted {', '.join(task.documents) or 'the change'}; "
+                                   f"approve to {delivery}, or revise / reject")
+            return
+        if status is False:
+            task.approval = None
+            task.transition(TaskState.REJECTED, "document rejected by owner")
+            return
+        task.transition(TaskState.APPROVED, "document approved by owner")
 
     def _implement(self, task: Task) -> None:
         fixing = task.state is TaskState.FIXING
@@ -391,7 +500,8 @@ class Orchestrator:
     def _commit(self, task: Task) -> None:
         # Iteration commits already hold the code; this catches anything left in
         # the tree (normally nothing, since artifacts live outside the repository).
-        sha = self._commit_all(task, f"feat: {task.request}\n\nthemis-ai task {task.id}: "
+        kind = "docs" if task.kind == "design" else "feat"
+        sha = self._commit_all(task, f"{kind}: {task.request}\n\nthemis-ai task {task.id}: "
                                      f"reviewed and approved by the orchestrated workflow.")
         task.transition(TaskState.COMMITTED, sha or f"approved at {self.git.head()[:12]}")
 
@@ -408,7 +518,9 @@ class Orchestrator:
         action = {"merge": "git_merge", "push": "git_push"}.get(delivery)
         if action is None:
             raise ValueError(f"unknown delivery mode: {delivery}")
-        status = self._approval_status(task, action)
+        # A design task reaches delivery only through the owner's approval of the
+        # document, whose request named this delivery: one decision, not two.
+        status = True if task.kind == "design" else self._approval_status(task, action)
         if status is None:
             raise ApprovalRequired(self.guard.check(action))
         if status is False:
@@ -452,10 +564,22 @@ class Orchestrator:
         return notes
 
     def _pr_title(self, task: Task) -> str:
-        summary = (self._spec(task).summary or task.request).strip().splitlines()[0]
+        summary = (task.request if task.kind == "design"
+                   else self._spec(task).summary or task.request).strip().splitlines()[0]
         return summary if len(summary) <= 72 else summary[:69].rstrip() + "..."
 
     def _pr_body(self, task: Task, repo_name: str) -> str:
+        if task.kind == "design":
+            reviews = sum(1 for t in task.transitions if t.from_state == TaskState.DOC_REVIEW.value)
+            lines = ["## Request", "", task.request.strip(), "", "## Documents", ""]
+            lines += [f"- `{d}`" for d in task.documents] or ["- (none)"]
+            lines += ["", "## Evidence", "",
+                      f"- chopin design task `{task.id}`: design only, no code. Independent design "
+                      f"review: {reviews} round(s), accepted"
+                      + (" (the owner accepted the last findings)" if any(
+                          t.note.startswith("owner accepted") for t in task.transitions) else "")
+                      + "; approved by the owner.", "", "Generated by chopin", ""]
+            return "\n".join(lines)
         spec = self._spec(task)
         lines = ["## Summary", "", spec.summary.strip(), "", "## Request", "", task.request.strip(), ""]
         others = [r.name for r in self._involved(task) if r.name != repo_name]
@@ -472,7 +596,10 @@ class Orchestrator:
         return "\n".join(lines)
 
     def _finish(self, task: Task, note: str) -> None:
-        if self.cfg.workflow.verification == "vm":
+        if task.kind == "design":
+            # A document is done when it is delivered: there is nothing to run on the VM.
+            task.transition(TaskState.COMPLETED, note)
+        elif self.cfg.workflow.verification == "vm":
             self._write_artifact(task, "vm", self._vm_checklist(task))
             task.transition(TaskState.AWAITING_VM_VERIFICATION,
                             f"{note}; try it on the enterprise VM, then verify or reopen")
@@ -482,6 +609,10 @@ class Orchestrator:
             raise ValueError(f"unknown verification mode: {self.cfg.workflow.verification}")
 
     # -------------------------------------------------------------- helpers
+    @staticmethod
+    def _rework_state(task: Task) -> TaskState:
+        return TaskState.DRAFTING if task.kind == "design" else TaskState.FIXING
+
     def _to_fixing(self, task: Task, feedback: str, note: str) -> None:
         task.pending_feedback = feedback
         spent = task.metrics.claude_cost_usd + self._openai_cost_estimate(task)
@@ -493,7 +624,7 @@ class Orchestrator:
             task.transition(TaskState.ESCALATED, f"{note}; cost budget exceeded (${spent:.2f})")
             return
         task.metrics.iterations += 1
-        task.transition(TaskState.FIXING, note)
+        task.transition(self._rework_state(task), note)
 
     def _next_gate(self, state: TaskState) -> TaskState:
         wf = self.cfg.workflow
@@ -699,7 +830,7 @@ class Orchestrator:
             raise RuntimeError(f"task {task.id} is not awaiting VM verification (state {task.state.value})")
         return task
 
-    def _repo_context(self, request: str, repo: RepoCtx) -> str:
+    def _repo_context(self, request: str, repo: RepoCtx, skip: set[str] | None = None) -> str:
         """Deterministic context bundle for the architect and the design reviewer,
         in priority order: the files the request names (whole), the tree, hits
         for identifiers mentioned in the request (e.g. KN-MODULE-4), then the
@@ -710,8 +841,10 @@ class Orchestrator:
         ids = set(re.findall(r"\b[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+\b", request))
         # CamelCase identifiers (SbomParser, handleGetProduct), not SHOUTING words.
         ids |= set(re.findall(r"\b[A-Za-z_]*[a-z][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*\b", request))
-        seen = set(_named_files(request, ids, files))
-        for f in sorted(seen):
+        skip = skip or set()
+        named = sorted(set(_named_files(request, ids, files)) - skip)
+        seen = set(named) | skip
+        for f in named:
             parts.append(f"### {f} (named in the request)\n\n{repo.ws.read_file(f)}")
         parts.append("### File tree\n\n" + "\n".join(files[:1500]))
         for ident in sorted(ids):

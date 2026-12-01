@@ -120,6 +120,9 @@ class WorkflowConfig:
     # or fails, the task records a GitHub compare link instead.
     pull_request: bool = False
     pr_tool: str = "gh"
+    # What a design task (chopin design) may change: its documents. A change
+    # outside these globs goes back to Claude without a review.
+    design_paths: list[str] = field(default_factory=lambda: ["**/*.md"])
     # Repository files given to the architect as context (globs, in order).
     context_globs: list[str] = field(
         default_factory=lambda: [

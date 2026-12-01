@@ -1,0 +1,187 @@
+"""Design tasks (chopin design): the document is the deliverable."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from themis_ai import cli
+from themis_ai.agents.base import ReviewKind
+from themis_ai.orchestrator import Orchestrator
+from themis_ai.state import TaskState
+
+from .conftest import FakeArchitect, FakeAuthor, git
+
+
+@pytest.fixture
+def design(repo, config):
+    """A design task's orchestrator; the quality gate would fail if it ever ran."""
+    config.tests.command = ["false"]
+
+    def _build(drafts=None, reviews=None):
+        architect = FakeArchitect(reviews={ReviewKind.DESIGN: reviews or []})
+        author = FakeAuthor(repo, drafts if drafts is not None else [{"docs/edr.md": "# EDR\n\nD1\n"}])
+        return Orchestrator(repo, config, architect, author), architect, author
+    return _build
+
+
+def path(task):
+    return [t.to_state for t in task.transitions]
+
+
+def test_review_rounds_then_one_owner_approval_delivers_the_document(design, repo, state_dir):
+    orch, architect, author = design(
+        drafts=[{"docs/edr.md": "# EDR\n\nD1 draft\n"}, {"docs/edr.md": "# EDR\n\nD1 draft\nD2 from review 1\n"}],
+        reviews=[False, True])
+    task = orch.start("Write EDR-REBUILD-02: rebuild on a schedule", design=True)
+
+    assert task.kind == "design"
+    assert task.state is TaskState.AWAITING_APPROVAL and task.approval.action == "approve_design"
+    assert path(task) == ["DRAFTING", "DOC_REVIEW", "DRAFTING", "DOC_REVIEW", "DESIGN_READY",
+                          "AWAITING_APPROVAL"]
+    # Never the architect, never the quality gate.
+    assert architect.requests == [] and task.metrics.test_runs == 0
+    # Claude got the reviewer's findings, in the same session.
+    assert author.calls[0]["feedback"] is None
+    assert "D3 is wrong about today" in author.calls[1]["feedback"]
+    assert author.calls[1]["session_id"] == "sess-d"
+    # The reviewer read the whole document as it stands, plus what changed.
+    last = architect.doc_reviews[-1]
+    assert "### docs/edr.md\n\n# EDR\n\nD1 draft\nD2 from review 1" in last["documents"]
+    assert "+D2 from review 1" in last["diff"]
+    assert task.documents == ["docs/edr.md"]
+    assert (state_dir / "artifacts" / task.id / "openai" / "design-review.md").exists()
+
+    task = orch.decide(task.id, True, comment="good")
+    assert task.state is TaskState.COMPLETED, task.last_error
+    assert git(repo, "show", f"{task.branch}:docs/edr.md") == "# EDR\n\nD1 draft\nD2 from review 1\n"
+    assert git(repo, "show", "main:README.md").startswith("# Themis")
+
+
+def test_a_change_outside_documents_goes_back_unreviewed(design, repo):
+    orch, architect, author = design(drafts=[
+        {"docs/edr.md": "# EDR\n", "feature.txt": "code\n"},
+        {"docs/edr.md": "# EDR\n", "feature.txt": "todo\n"}])
+    task = orch.start("Write EDR-X-01", design=True)
+
+    assert task.state is TaskState.AWAITING_APPROVAL
+    assert len(architect.doc_reviews) == 1
+    assert "Undo your changes to:\n- feature.txt" in author.calls[1]["feedback"]
+    assert task.transitions[2].note == "1 non-document change(s)"
+
+
+def test_nothing_written_goes_back_without_a_review(design):
+    orch, architect, author = design(drafts=[{}, {"docs/edr.md": "# EDR\n"}])
+    task = orch.start("Write EDR-X-01", design=True)
+    assert task.state is TaskState.AWAITING_APPROVAL
+    assert "No document was written" in author.calls[1]["feedback"]
+    assert len(architect.doc_reviews) == 1
+
+
+def test_owner_revision_sends_feedback_to_claude_and_back_to_review(design):
+    orch, architect, author = design(drafts=[{"docs/edr.md": "# EDR\n\nv1\n"},
+                                             {"docs/edr.md": "# EDR\n\nv2\n"}])
+    task = orch.start("Write EDR-X-01", design=True)
+    task = orch.revise(task.id, "Choice 2: the owner picks per Product, not per Release")
+
+    assert task.state is TaskState.AWAITING_APPROVAL
+    assert "Choice 2: the owner picks per Product" in author.calls[1]["feedback"]
+    assert len(architect.doc_reviews) == 2
+    task = orch.decide(task.id, False, comment="not now")
+    assert task.state is TaskState.REJECTED
+
+
+def test_escalation_after_the_budget_and_accepting_the_findings(design, config):
+    config.workflow.max_iterations = 1
+    orch, architect, _ = design(drafts=[{"docs/edr.md": "a\n"}, {"docs/edr.md": "b\n"}],
+                                reviews=[False, False])
+    task = orch.start("Write EDR-X-01", design=True)
+    assert task.state is TaskState.ESCALATED
+
+    task = orch.resume(task.id, guidance="D3 stays as written", accept=True)
+    assert task.state is TaskState.AWAITING_APPROVAL and task.approval.action == "approve_design"
+    assert len(architect.doc_reviews) == 2
+
+
+def test_escalation_resumed_with_guidance_drafts_again(design, config):
+    config.workflow.max_iterations = 1
+    orch, architect, author = design(drafts=[{"docs/edr.md": "a\n"}, {"docs/edr.md": "b\n"},
+                                             {"docs/edr.md": "c\n"}], reviews=[False, False, True])
+    task = orch.start("Write EDR-X-01", design=True)
+    task = orch.resume(task.id, guidance="measure D3 on main")
+    assert task.state is TaskState.AWAITING_APPROVAL
+    assert "measure D3 on main" in author.calls[2]["feedback"]
+    # Every later review sees the owner's decision.
+    assert "measure D3 on main" in architect.doc_reviews[-1]["request"]
+
+
+def test_push_and_pr_follow_the_document_approval_and_no_vm_step(design, repo, config, tmp_path):
+    remote = tmp_path / "themis.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    git(repo, "remote", "add", "origin", str(remote))
+    gh = tmp_path / "gh"
+    body = tmp_path / "body.md"
+    gh.write_text(f'#!/bin/sh\ncat > {body}\necho "$*" > {tmp_path}/args\n'
+                  'echo "https://github.com/o/themis/pull/9"\n')
+    gh.chmod(0o755)
+    config.workflow.delivery = "push"
+    config.workflow.verification = "vm"
+    config.workflow.pull_request = True
+    config.workflow.pr_tool = str(gh)
+    orch, _, _ = design()
+    task = orch.start("Write EDR-REBUILD-02: rebuild on a schedule", design=True)
+    assert "approve to push the branch and open the PR" in task.approval.reason
+
+    task = orch.decide(task.id, True)
+    assert task.state is TaskState.COMPLETED, task.last_error
+    assert task.pull_requests == {"themis": "https://github.com/o/themis/pull/9"}
+    assert git(remote, "show", f"{task.branch}:docs/edr.md") == "# EDR\n\nD1\n"
+    text = body.read_text()
+    assert "- `docs/edr.md`" in text and "design only, no code" in text
+    assert text.rstrip().endswith("Generated by chopin")
+    assert "--title Write EDR-REBUILD-02: rebuild on a schedule" in (tmp_path / "args").read_text()
+
+
+def test_dry_run_commits_locally_only(design, config):
+    config.workflow.delivery = "push"
+    orch, _, _ = design()
+    task = orch.start("Write EDR-X-01", dry_run=True, design=True)
+    assert "commit it on the local branch" in task.approval.reason
+    task = orch.decide(task.id, True)
+    assert task.state is TaskState.COMPLETED and task.pull_requests == {}
+
+
+def test_reviewer_gets_the_repository_context_without_the_document_twice(design, repo):
+    (repo / "docs").mkdir()
+    (repo / "docs" / "EDR-REBUILD-01.md").write_text("# EDR-REBUILD-01\n\nD47 the GUI\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "edr")
+    orch, architect, _ = design(drafts=[{"docs/EDR-REBUILD-01.md": "# EDR-REBUILD-01\n\nD47\nD48 new\n"}])
+    orch.start("Add D48 to EDR-REBUILD-01 from the review of D47", design=True)
+    review = architect.doc_reviews[0]
+    assert "D48 new" in review["documents"]
+    assert "### File tree" in review["context"] and "D47 the GUI" not in review["context"]
+    assert "docs/EDR-REBUILD-01.md (named in the request)" not in review["context"]
+
+
+def test_cli_design_and_status(repo, config, monkeypatch, tmp_path, capsys):
+    cfg = tmp_path / "target.yaml"
+    cfg.write_text(f"target: {{name: themis}}\nworkflow: {{state_dir: {config.workflow.state_dir}}}\n")
+    calls = []
+
+    def fake_build(repos):
+        orch = Orchestrator(repos[0].root, repos[0].cfg, FakeArchitect(),
+                            FakeAuthor(repos[0].root, [{"docs/edr.md": "# EDR\n"}]))
+        calls.append(orch)
+        return orch
+
+    monkeypatch.setattr(cli, "build_orchestrator", fake_build)
+    assert cli.main(["-c", str(cfg), "-w", str(repo), "design", "Write", "EDR-X-01"]) == 10
+    out = capsys.readouterr().out
+    assert "(design only)" in out and "documents:  docs/edr.md" in out
+    assert "git diff main...agent/" in out
+    assert cli.main(["-c", str(cfg), "-w", str(repo), "--json", "approve"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "COMPLETED"

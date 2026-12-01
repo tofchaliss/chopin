@@ -325,3 +325,39 @@ def test_claude_runner_strips_nested_session_marker(tmp_path, monkeypatch):
                         lambda cmd, **kw: seen.update(kw) or subprocess.CompletedProcess(cmd, 0, "", ""))
     claude_code._default_runner(["claude"], tmp_path, 5)
     assert "CLAUDECODE" not in seen["env"]
+
+
+def test_claude_writes_documents_as_the_design_author(tmp_path):
+    seen = {}
+
+    def runner(cmd, cwd, timeout, env):
+        seen["cmd"], seen["env"] = cmd, env
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": "wrote the EDR",
+                                                               "session_id": "d1"}), "")
+
+    impl = ClaudeCodeImplementer(ClaudeConfig(), tmp_path, runner=runner, principles="PRINCIPLE-42")
+    res = impl.write_document("Write EDR-X-01", env={"A": "1"})
+    cmd = seen["cmd"]
+    role = cmd[cmd.index("--append-system-prompt") + 1]
+    assert "Design Author" in role and "PRINCIPLE-42" in role and "Development Agent" not in role
+    assert "Write EDR-X-01" in cmd[2] and "--resume" not in cmd
+    assert "Bash(git push:*)" in cmd[cmd.index("--disallowedTools"):]
+    assert seen["env"] == {"A": "1"} and res.ok and res.session_id == "d1"
+
+    impl.write_document("Write EDR-X-01", feedback="D3 is wrong", session_id="d1")
+    assert "D3 is wrong" in seen["cmd"][2] and seen["cmd"][seen["cmd"].index("--resume") + 1] == "d1"
+
+
+def test_openai_reviews_a_document_with_the_target_rules():
+    payload = {"verdict": "reject", "summary": "D3 contradicts EDR-VEX-01", "findings": [
+        {"severity": "high", "file": "docs/edr.md § D3", "message": "contradicts",
+         "required_change": "align with EDR-VEX-01 D7"}]}
+    responses = FakeResponses([payload])
+    agent = OpenAIArchitectReviewer(OpenAIConfig(), client=SimpleNamespace(responses=responses),
+                                    target_notes="RULE-XYZ", principles="PRINCIPLE-42")
+    review = agent.review_document("Write EDR-X-01", "### docs/edr.md\n\nD3", "+D3", "CTX-TREE")
+    assert review.kind is ReviewKind.DESIGN and not review.accepted
+    assert review.blocking("high")[0].file == "docs/edr.md § D3"
+    call = responses.calls[0]
+    assert "Design Review Agent" in call["instructions"] and "RULE-XYZ" in call["instructions"]
+    assert all(s in call["input"] for s in ("Write EDR-X-01", "### docs/edr.md", "+D3", "CTX-TREE"))

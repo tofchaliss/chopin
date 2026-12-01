@@ -35,6 +35,10 @@ class TaskState(str, Enum):
     CODE_REVIEW = "CODE_REVIEW"
     SECURITY_REVIEW = "SECURITY_REVIEW"
     FINAL_REVIEW = "FINAL_REVIEW"
+    # Design tasks (chopin design): the document is the deliverable. Claude drafts
+    # it, OpenAI reviews it; no code, no quality gate, no VM step.
+    DRAFTING = "DRAFTING"
+    DOC_REVIEW = "DOC_REVIEW"
     APPROVED = "APPROVED"
     COMMITTED = "COMMITTED"
     # Code delivered; the owner tries the feature on the enterprise VM (Themis +
@@ -55,15 +59,18 @@ TERMINAL_STATES = {TaskState.COMPLETED, TaskState.REJECTED, TaskState.ABORTED}
 _CONTROL = {TaskState.AWAITING_APPROVAL, TaskState.ESCALATED, TaskState.FAILED, TaskState.ABORTED}
 
 TRANSITIONS: dict[TaskState, set[TaskState]] = {
-    TaskState.NEW: {TaskState.ANALYZING},
+    TaskState.NEW: {TaskState.ANALYZING, TaskState.DRAFTING},
     TaskState.ANALYZING: {TaskState.DESIGN_READY},
-    TaskState.DESIGN_READY: {TaskState.IMPLEMENTING, TaskState.REJECTED},
+    # A design task's DESIGN_READY is the reviewed document: approved, it is delivered.
+    TaskState.DESIGN_READY: {TaskState.IMPLEMENTING, TaskState.APPROVED, TaskState.REJECTED},
     TaskState.IMPLEMENTING: {TaskState.TESTING},
     TaskState.TESTING: {TaskState.CODE_REVIEW, TaskState.FIXING},
     TaskState.FIXING: {TaskState.TESTING},
     TaskState.CODE_REVIEW: {TaskState.SECURITY_REVIEW, TaskState.FINAL_REVIEW, TaskState.APPROVED, TaskState.FIXING},
     TaskState.SECURITY_REVIEW: {TaskState.FINAL_REVIEW, TaskState.APPROVED, TaskState.FIXING},
     TaskState.FINAL_REVIEW: {TaskState.APPROVED, TaskState.FIXING},
+    TaskState.DRAFTING: {TaskState.DOC_REVIEW},
+    TaskState.DOC_REVIEW: {TaskState.DESIGN_READY, TaskState.DRAFTING},
     TaskState.APPROVED: {TaskState.COMMITTED},
     TaskState.COMMITTED: {TaskState.COMPLETED, TaskState.AWAITING_VM_VERIFICATION},
     # verify -> COMPLETED; reopen (the VM test failed) -> FIXING.
@@ -72,7 +79,8 @@ TRANSITIONS: dict[TaskState, set[TaskState]] = {
     TaskState.AWAITING_APPROVAL: set(TaskState) - {TaskState.NEW},
     # The owner may also accept a review's remaining findings and move on to the next gate.
     TaskState.ESCALATED: {TaskState.FIXING, TaskState.ABORTED, TaskState.REJECTED,
-                          TaskState.SECURITY_REVIEW, TaskState.FINAL_REVIEW, TaskState.APPROVED},
+                          TaskState.SECURITY_REVIEW, TaskState.FINAL_REVIEW, TaskState.APPROVED,
+                          TaskState.DRAFTING, TaskState.DESIGN_READY},
     TaskState.FAILED: set(TaskState) - {TaskState.NEW},
     TaskState.REJECTED: set(),
     TaskState.COMPLETED: set(),
@@ -163,6 +171,11 @@ class Task:
     vm_results: list[dict[str, Any]] = field(default_factory=list)
     # Pull request (or compare link) per pushed repository, by name.
     pull_requests: dict[str, str] = field(default_factory=dict)
+    # "feature" (code: design, build, test, review, VM) or "design" (the
+    # document is the deliverable: draft, review, owner approval, delivery).
+    kind: str = "feature"
+    # A design task's documents (repository paths), as of the last review.
+    documents: list[str] = field(default_factory=list)
     # Dry run: build, test and review on local branches only — nothing is
     # pushed, no PR, no VM step.
     dry_run: bool = False
@@ -176,12 +189,12 @@ class Task:
 
     @classmethod
     def create(cls, request: str, base_branch: str, branch_prefix: str,
-               iteration_budget: int = 3, repo: str = "") -> "Task":
+               iteration_budget: int = 3, repo: str = "", kind: str = "feature") -> "Task":
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         task_id = f"{stamp}-{uuid.uuid4().hex[:6]}"
         branch = f"{branch_prefix}{_slug(request)}-{task_id[-6:]}"
         return cls(id=task_id, request=request, branch=branch, base_branch=base_branch,
-                   iteration_budget=iteration_budget, repo=repo)
+                   iteration_budget=iteration_budget, repo=repo, kind=kind)
 
     @property
     def is_terminal(self) -> bool:

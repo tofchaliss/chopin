@@ -60,6 +60,11 @@ class LocalGit:
             args += ["--", ".", *(f":(exclude){p}" for p in exclude)]
         return self._git(*args)
 
+    def changed_files(self, base: str) -> list[str]:
+        """Paths changed on HEAD since it diverged from base (deleted ones included)."""
+        self.guard.enforce("git_diff")
+        return self._git("diff", "--name-only", "--no-renames", f"{base}...HEAD").splitlines()
+
     def log(self, n: int = 20) -> str:
         self.guard.enforce("git_log")
         return self._git("log", f"-{n}", "--oneline", "--decorate")
