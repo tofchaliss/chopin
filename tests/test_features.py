@@ -570,3 +570,22 @@ def test_output_names_the_design_and_checklist_paths(platform, tmp_path):
     checklist = state / "artifacts" / task.id / "vm-checklist.md"
     assert checklist.exists() and f"follow {checklist}," in out
     assert "read the design" not in out
+
+
+def test_project_context_stays_within_one_input_budget(platform):
+    runtime, core, state, build = platform
+    orch, architect, _ = build()
+    for r in orch.repos.values():
+        r.cfg.openai.context_budget_chars = 10_000
+    (runtime / "README.md").write_text("# runtime\n" + "x" * 2_000 + "\n")
+    git(runtime, "commit", "-qam", "big readme")
+    orch.cfg.openai.input_budget_chars = 600
+    orch.start("Add retry to outward actions")
+    ctx = architect.contexts[0]
+    # The primary is cut to the budget; the secondary gets only what is left.
+    assert "# Repository: runtime (primary)" in ctx and "context truncated at" in ctx
+    assert "# Repository: core" in ctx and len(ctx) <= 600
+    orch.abort()
+    orch.cfg.openai.input_budget_chars = 40
+    orch.start("Add retry again")
+    assert architect.contexts[1].endswith("# Repository: core\n\n(left out: the input budget is spent)")

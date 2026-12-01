@@ -33,6 +33,11 @@ class OpenAIConfig:
     api_key_env: str = "OPENAI_API_KEY"
     # Character budget for repository context sent to the architect.
     context_budget_chars: int = 120_000
+    # Ceiling for everything chopin sends in one request (context, documents,
+    # diff). gpt-5 takes ~272k input tokens; even at 3 characters a token (code
+    # and paths; prose is nearer 4), 700k characters is ~233k tokens. Each
+    # repository's context_budget_chars is cut to fit what is left.
+    input_budget_chars: int = 700_000
     # Character budget for diffs sent to reviewers.
     diff_budget_chars: int = 150_000
     timeout_seconds: int = 600
