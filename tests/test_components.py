@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -316,15 +317,44 @@ def test_context_globs_are_anchored_at_the_root(rel, pattern, expected):
     assert glob_match(rel, pattern) is expected
 
 
-def test_claude_runner_strips_nested_session_marker(tmp_path, monkeypatch):
+def test_claude_runner_streams_lines_and_strips_nested_session_marker(tmp_path, monkeypatch):
     from themis_ai.agents import claude_code
 
-    seen = {}
     monkeypatch.setenv("CLAUDECODE", "1")
-    monkeypatch.setattr(claude_code.subprocess, "run",
-                        lambda cmd, **kw: seen.update(kw) or subprocess.CompletedProcess(cmd, 0, "", ""))
-    claude_code._default_runner(["claude"], tmp_path, 5)
-    assert "CLAUDECODE" not in seen["env"]
+    script = ("import json, os, sys\n"
+              "print(json.dumps({'type': 'assistant', 'message': {'content': ["
+              "{'type': 'tool_use', 'name': 'Read', 'input': {'file_path': 'docs/edr.md'}}]}}), flush=True)\n"
+              "print(json.dumps({'type': 'result', 'result': os.environ.get('CLAUDECODE', 'unset'), "
+              "'session_id': 's'}), flush=True)\n"
+              "print('warn', file=sys.stderr)\n")
+    lines = []
+    proc = claude_code._default_runner([sys.executable, "-c", script], tmp_path, 30, {"X": "1"},
+                                       on_line=lines.append)
+    assert len(lines) == 2 and claude_code.describe(lines[0]) == ["Read docs/edr.md"]
+    assert proc.returncode == 0 and proc.stderr == "warn\n"
+    res = ClaudeCodeImplementer._parse(proc)
+    assert res.ok and res.summary == "unset" and res.session_id == "s"
+
+
+def test_claude_runner_stops_at_its_time_limit(tmp_path):
+    from themis_ai.agents import claude_code
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        claude_code._default_runner([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path, 1)
+
+
+def test_describe_claude_events():
+    from themis_ai.agents.claude_code import describe
+
+    event = {"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "Reading the record first.\nThen D7."},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "go test ./internal/knowledge/..."}},
+        {"type": "tool_use", "name": "Edit", "input": {"file_path": "x" * 300}}]}}
+    out = describe(json.dumps(event))
+    assert out[0] == "says: Reading the record first."
+    assert out[1] == "Bash go test ./internal/knowledge/..."
+    assert out[2].startswith("Edit xxx") and out[2].endswith("...") and len(out[2]) == 140
+    assert describe('{"type": "stream_event"}') == [] and describe("not json") == []
 
 
 def test_claude_writes_documents_as_the_design_author(tmp_path):
@@ -361,3 +391,11 @@ def test_openai_reviews_a_document_with_the_target_rules():
     call = responses.calls[0]
     assert "Design Review Agent" in call["instructions"] and "RULE-XYZ" in call["instructions"]
     assert all(s in call["input"] for s in ("Write EDR-X-01", "### docs/edr.md", "+D3", "CTX-TREE"))
+
+
+def test_claude_progress_shows_repository_paths(tmp_path):
+    seen = []
+    impl = ClaudeCodeImplementer(ClaudeConfig(), tmp_path, on_progress=seen.append)
+    impl._progress(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Edit", "input": {"file_path": f"{tmp_path.resolve()}/docs/edr.md"}}]}}))
+    assert seen == ["Edit docs/edr.md"]

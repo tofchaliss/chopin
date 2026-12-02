@@ -32,6 +32,10 @@ to a human instead of looping forever.
 from __future__ import annotations
 
 import re
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -306,7 +310,9 @@ class Orchestrator:
                 self._fail(task, before, f"{type(e).__name__}: {e}")
             self.state.save(task)
             if task.state is not before:
-                self._emit(f"{before.value} -> {task.state.value}", task)
+                note = task.transitions[-1].note if task.transitions else ""
+                self._emit(f"{before.value} -> {task.state.value}"
+                           + (f"  ({note[:160]})" if note else ""), task)
         return task
 
     # ------------------------------------------------------------- handlers
@@ -335,7 +341,10 @@ class Orchestrator:
 
     def _analyze(self, task: Task) -> None:
         context = self._context(task)
-        spec = self.architect.design(self._design_request(task), context)
+        request = self._design_request(task)
+        with self._working(task, f"OpenAI architect: designing from {_k(len(request) + len(context))} "
+                                 "characters of context"):
+            spec = self.architect.design(request, context)
         self._account(task, spec.usage, "openai")
         unknown = [r for r in spec.repositories if r not in self.repos]
         if unknown:
@@ -387,10 +396,14 @@ class Orchestrator:
         revising = task.pending_feedback is not None
         request = task.request + (f"\n\nThe document under work is `{task.record}`."
                                   if task.record else "")
-        result = self.implementer.write_document(
-            request, feedback=task.pending_feedback, session_id=task.claude_session_id,
-            env=self._run_env(task) or None)
+        with self._working(task, "Claude Code: " + ("revising the document" if revising
+                                                     else "writing the document")):
+            result = self.implementer.write_document(
+                request, feedback=task.pending_feedback, session_id=task.claude_session_id,
+                env=self._run_env(task) or None)
         self._account(task, result.usage, "claude")
+        self._emit(f"Claude Code: ${result.usage.cost_usd:.2f} this round, "
+                   f"${task.metrics.claude_cost_usd:.2f} so far", task)
         if result.session_id:
             task.claude_session_id = result.session_id
         heading = f"Revision {task.metrics.iterations}" if revising else "First draft"
@@ -440,8 +453,12 @@ class Orchestrator:
         left = (oa.input_budget_chars - len(documents) - min(len(diff), oa.diff_budget_chars)
                 - len(request) - 20_000)
         context = self._context(task, skip=set(task.documents), budget=max(left, 0))
-        review = self.architect.review_document(request, documents, diff, context)
+        rounds = sum(1 for t in task.transitions if t.to_state == TaskState.DOC_REVIEW.value)
+        size = len(request) + len(documents) + min(len(diff), oa.diff_budget_chars) + len(context)
+        with self._working(task, f"OpenAI design review, round {rounds}: sending {_k(size)} characters"):
+            review = self.architect.review_document(request, documents, diff, context)
         self._account(task, review.usage, "openai")
+        self._emit_verdict(task, review)
         self._write_artifact(task, ReviewKind.DESIGN, review.to_markdown())
         self.state.record_decision(task, "design-review", {
             "accepted": review.accepted, "summary": review.summary,
@@ -483,15 +500,19 @@ class Orchestrator:
             "it decides; where the specification and the record differ, the record wins, and say so "
             "in your summary. Record what you built in it the way the repository does."
             if task.record else "")
-        result = self.implementer.implement(
-            request, self._spec(task),
-            # Set outside FIXING only after an attempt was cut off at its time limit.
-            feedback=task.pending_feedback,
-            session_id=task.claude_session_id,
-            extra_dirs=[self.repos[w.name].root for w in task.secondary.values()] or None,
-            env=self._run_env(task) or None,
-        )
+        with self._working(task, f"Claude Code: fixing (iteration {task.metrics.iterations})"
+                                 if fixing else "Claude Code: implementing"):
+            result = self.implementer.implement(
+                request, self._spec(task),
+                # Set outside FIXING only after an attempt was cut off at its time limit.
+                feedback=task.pending_feedback,
+                session_id=task.claude_session_id,
+                extra_dirs=[self.repos[w.name].root for w in task.secondary.values()] or None,
+                env=self._run_env(task) or None,
+            )
         self._account(task, result.usage, "claude")
+        self._emit(f"Claude Code: ${result.usage.cost_usd:.2f} this round, "
+                   f"${task.metrics.claude_cost_usd:.2f} so far", task)
         if result.session_id:
             task.claude_session_id = result.session_id
         heading = f"Fix iteration {task.metrics.iterations}" if fixing else "Initial implementation"
@@ -518,8 +539,14 @@ class Orchestrator:
         results = []
         for repo in self._involved(task):
             prefix = f"{repo.name}:" if multi else ""
-            results.append(repo.ws.run_check(f"{prefix}tests", repo.cfg.tests, env=env))
-            results.append(repo.ws.run_check(f"{prefix}lint", repo.cfg.lint, env=env))
+            for name, check in ((f"{prefix}tests", repo.cfg.tests), (f"{prefix}lint", repo.cfg.lint)):
+                if not check.command:
+                    results.append(repo.ws.run_check(name, check, env=env))
+                    continue
+                with self._working(task, f"{repo.name}: running `{' '.join(check.command)}`"):
+                    result = repo.ws.run_check(name, check, env=env)
+                self._emit(f"{repo.name}: {name} {'PASS' if result.passed else 'FAIL'}", task)
+                results.append(result)
         report = "\n".join(r.to_markdown() for r in results)
         self._write_artifact(task, "tests", f"# Test results (run {task.metrics.test_runs})\n\n{report}")
         self.state.record_decision(task, "checks", {"results": [r.to_dict() for r in results]})
@@ -537,9 +564,11 @@ class Orchestrator:
             self._to_fixing(task, "The change is empty: no code was modified relative to "
                                   f"{task.base_branch}. Implement the specification.", "empty diff")
             return
-        review = self.architect.review(kind, self._review_request(task), self._spec(task), diff,
-                                       self._checks_summary(task))
+        with self._working(task, f"OpenAI {kind.value} review: sending a {_k(len(diff))}-character diff"):
+            review = self.architect.review(kind, self._review_request(task), self._spec(task), diff,
+                                           self._checks_summary(task))
         self._account(task, review.usage, "openai")
+        self._emit_verdict(task, review)
         self._write_artifact(task, kind, review.to_markdown())
         self.state.record_decision(task, f"{kind.value}-review", {
             "accepted": review.accepted, "summary": review.summary,
@@ -669,6 +698,39 @@ class Orchestrator:
             raise ValueError(f"unknown verification mode: {self.cfg.workflow.verification}")
 
     # -------------------------------------------------------------- helpers
+    # Seconds between "still working" lines while a long step runs.
+    heartbeat_seconds: float = 60.0
+
+    @contextmanager
+    def _working(self, task: Task, label: str) -> Iterator[None]:
+        """Say when a long step starts, that it is still running every
+        ``heartbeat_seconds``, and when it ends: chopin is never silent for long."""
+        start = time.monotonic()
+        self._emit(f"{label}...", task)
+        stop = threading.Event()
+
+        def beat() -> None:
+            while not stop.wait(self.heartbeat_seconds):
+                self._emit(f"  still working ({_elapsed(start)})", task)
+
+        beater = threading.Thread(target=beat, daemon=True)
+        beater.start()
+        try:
+            yield
+        except BaseException:
+            stop.set()
+            beater.join()
+            self._emit(f"  stopped after {_elapsed(start)}", task)
+            raise
+        stop.set()
+        beater.join()
+        self._emit(f"  done in {_elapsed(start)}", task)
+
+    def _emit_verdict(self, task: Task, review: Review) -> None:
+        blocking = review.blocking(self.cfg.workflow.block_on_severity)
+        self._emit(f"  {review.kind.value} review: {'accept' if review.accepted else 'reject'}, "
+                   f"{len(review.findings)} finding(s), {len(blocking)} blocking", task)
+
     @staticmethod
     def _rework_state(task: Task) -> TaskState:
         return TaskState.DRAFTING if task.kind == "design" else TaskState.FIXING
@@ -968,6 +1030,15 @@ def _named_files(request: str, ids: set[str], files: list[str]) -> list[str]:
     or by a file name without its extension (``EDR-REBUILD-01``)."""
     words = {w.strip("`'\"()[],.;:") for w in request.split()}
     return [f for f in files if f in words or Path(f).stem in ids]
+
+
+def _k(chars: int) -> str:
+    return f"{chars / 1000:.0f}k" if chars >= 1000 else str(chars)
+
+
+def _elapsed(start: float) -> str:
+    seconds = int(time.monotonic() - start)
+    return f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
 
 
 def _go_version(go_mod: Path) -> str:
