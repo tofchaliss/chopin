@@ -214,6 +214,9 @@ class Orchestrator:
         if task.kind == "design":
             # The document is in the branch: Claude revises it and the reviewer reads it again.
             task.pending_feedback = f"## The owner's feedback on the document\n\n{feedback}"
+            # The reviewer must see it too: a change the owner asked for is sourced,
+            # not invented, and is not reopened.
+            task.owner_guidance.append(feedback)
             task.iteration_budget = task.metrics.iterations + self.cfg.workflow.max_iterations
             task.transition(TaskState.DRAFTING, f"revision {round_no} requested by {by}")
             self.state.save(task)

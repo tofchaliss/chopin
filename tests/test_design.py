@@ -250,3 +250,13 @@ def test_cli_design_with_a_record(psirt, config, monkeypatch, tmp_path, capsys):
     assert cli.main(["-c", str(cfg), "-w", str(psirt), "design", "Review it",
                      "--record", "EDR-PSIRT-02"]) == 10
     assert "record:     docs/EDR-PSIRT-02.md" in capsys.readouterr().out
+
+
+def test_the_reviewer_sees_the_owners_revision_as_a_decision(design):
+    orch, architect, author = design(drafts=[{"docs/edr.md": "# EDR\n\nv1\n"},
+                                             {"docs/edr.md": "# EDR\n\nv2, case per product\n"}])
+    task = orch.start("Write EDR-X-01", design=True)
+    orch.revise(task.id, "1. One case per product, not per issue.\n2. Drop step I7.")
+    last = architect.doc_reviews[-1]["request"]
+    assert "Owner decisions" in last and "1. One case per product, not per issue." in last
+    assert "Owner decisions" not in architect.doc_reviews[0]["request"]
