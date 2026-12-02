@@ -172,7 +172,7 @@ class Orchestrator:
                             f"owner accepted the remaining {REVIEW_STATE[review].value} findings")
         elif task.state is TaskState.ESCALATED:
             # A human has looked at the escalation: extend the budget and retry.
-            task.iteration_budget = task.metrics.iterations + self.cfg.workflow.max_iterations
+            self._fresh_budgets(task)
             task.metrics.iterations += 1
             if guidance:
                 task.owner_guidance.append(guidance)
@@ -221,7 +221,7 @@ class Orchestrator:
             # The reviewer must see it too: a change the owner asked for is sourced,
             # not invented, and is not reopened.
             task.owner_guidance.append(feedback)
-            task.iteration_budget = task.metrics.iterations + self.cfg.workflow.max_iterations
+            self._fresh_budgets(task)
             task.transition(TaskState.DRAFTING, f"revision {round_no} requested by {by}")
             self.state.save(task)
             return self.advance(task)
@@ -229,6 +229,7 @@ class Orchestrator:
         prior = self.state.read_artifact(task.id, ARTIFACTS["architecture"])
         if prior:
             self.state.write_artifact(task.id, f"openai/architecture-r{round_no - 1}.md", prior)
+        self._fresh_budgets(task)
         task.transition(TaskState.ANALYZING, f"design revision {round_no} requested by {by}")
         self.state.save(task)
         return self.advance(task)
@@ -272,7 +273,7 @@ class Orchestrator:
         context = ("on the enterprise VM (Themis and the Harness together)" if where == "vm"
                    else f"on {where}")
         task.pending_feedback = f"The feature failed when the owner tried it {context}:\n\n{failure}"
-        task.iteration_budget = task.metrics.iterations + self.cfg.workflow.max_iterations
+        self._fresh_budgets(task)
         task.metrics.iterations += 1
         task.transition(TaskState.FIXING, f"failed on {_place(where)}; reopened by {by}")
         self.state.save(task)
@@ -737,16 +738,27 @@ class Orchestrator:
 
     def _to_fixing(self, task: Task, feedback: str, note: str) -> None:
         task.pending_feedback = feedback
-        spent = task.metrics.claude_cost_usd + self._openai_cost_estimate(task)
+        spent = self._spent(task) - task.cost_window_start
         if task.metrics.iterations >= task.iteration_budget:
             task.transition(TaskState.ESCALATED, f"{note}; iteration budget "
                                                  f"({task.iteration_budget}) exhausted")
             return
         if spent > self.cfg.workflow.max_cost_usd:
-            task.transition(TaskState.ESCALATED, f"{note}; cost budget exceeded (${spent:.2f})")
+            task.transition(TaskState.ESCALATED, f"{note}; cost budget exceeded (${spent:.2f} since "
+                                                 f"the owner last stepped in, ${self._spent(task):.2f} "
+                                                 "in all)")
             return
         task.metrics.iterations += 1
         task.transition(self._rework_state(task), note)
+
+    def _spent(self, task: Task) -> float:
+        return task.metrics.claude_cost_usd + self._openai_cost_estimate(task)
+
+    def _fresh_budgets(self, task: Task) -> None:
+        """The owner stepped in (revise, resume, reopen): a new round budget and a
+        new cost budget, counted from here."""
+        task.iteration_budget = task.metrics.iterations + self.cfg.workflow.max_iterations
+        task.cost_window_start = self._spent(task)
 
     def _next_gate(self, state: TaskState) -> TaskState:
         wf = self.cfg.workflow
@@ -1005,7 +1017,7 @@ class Orchestrator:
         seen = set(named) | skip
         for f in named:
             parts.append(f"### {f} (named in the request)\n\n{repo.ws.read_file(f)}")
-        parts.append("### File tree\n\n" + "\n".join(files[:1500]))
+        parts.append(_file_tree(files))
         for ident in sorted(ids):
             hits = repo.ws.search_code(ident, limit=50)
             parts.append(f"### References to `{ident}`\n\n" + ("\n".join(hits) or "(no matches in repository)"))
@@ -1039,6 +1051,27 @@ def _k(chars: int) -> str:
 def _elapsed(start: float) -> str:
     seconds = int(time.monotonic() - start)
     return f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+# The complete file list is sent when it fits; a very large repository gets its
+# folders only. Either way the reviewer is told which it got.
+TREE_BUDGET_CHARS = 200_000
+
+
+def _file_tree(files: list[str]) -> str:
+    """Every file, grouped by folder, and a statement of completeness: a
+    reviewer must not read a path left out of a cut list as missing."""
+    by_dir: dict[str, list[str]] = {}
+    for f in files:
+        d, _, name = f.rpartition("/")
+        by_dir.setdefault(d, []).append(name)
+    full = "\n".join(f"{d or '.'}/: {' '.join(names)}" for d, names in by_dir.items())
+    if len(full) <= TREE_BUDGET_CHARS:
+        return (f"### File tree (complete: all {len(files)} files, grouped by folder; a path that "
+                f"is not listed does not exist)\n\n{full}")
+    dirs = "\n".join(f"{d or '.'}/ ({len(names)} files)" for d, names in by_dir.items())
+    return (f"### File tree (INCOMPLETE: folders only, {len(files)} files in all; a file not "
+            f"listed may still exist, so never call it missing)\n\n{dirs}")
 
 
 def _go_version(go_mod: Path) -> str:

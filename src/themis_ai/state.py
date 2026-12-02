@@ -159,6 +159,8 @@ class Task:
     spec: dict[str, Any] | None = None
     # Fix cycles allowed before escalating; a human can extend it on resume.
     iteration_budget: int = 3
+    # Spend (USD) when the owner last stepped in; the cost budget counts from here.
+    cost_window_start: float = 0.0
     approval: PendingApproval | None = None
     last_error: str | None = None
     commits: list[str] = field(default_factory=list)
