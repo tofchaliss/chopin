@@ -231,6 +231,11 @@ chopin revise -f ~/review.md --no-review         # Claude applies the saved revi
 
 `--no-review` skips chopin's own review of that revision; leave it out to have both.
 
+**The pull request's title** describes the documents as they stand when you approve: after every
+revision Claude ends its summary with a `Title: docs: …` line (for example `docs: EDR-PSIRT-02
+revision 18, administrative fence lowering`), and the latest one is used. `chopin approve --title
+"…"` sets your own.
+
 **One review on its own:** `chopin review --record EDR-PSIRT-02 [--at REF] [-m FOCUS]` reviews a
 record once, as it stands or as of a commit, with no task and no Claude, and saves the result
 under `<state dir>/reviews/`. Use it to compare chopin's reviewer with another one on the same text.
