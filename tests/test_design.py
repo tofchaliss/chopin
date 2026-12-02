@@ -260,3 +260,25 @@ def test_the_reviewer_sees_the_owners_revision_as_a_decision(design):
     last = architect.doc_reviews[-1]["request"]
     assert "Owner decisions" in last and "1. One case per product, not per issue." in last
     assert "Owner decisions" not in architect.doc_reviews[0]["request"]
+
+
+def test_long_steps_say_when_they_start_while_they_run_and_when_they_end(repo, config):
+    import time
+
+    class SlowAuthor(FakeAuthor):
+        def write_document(self, request, **kw):
+            time.sleep(0.25)
+            return super().write_document(request, **kw)
+
+    events = []
+    orch = Orchestrator(repo, config, FakeArchitect(), SlowAuthor(repo, [{"docs/edr.md": "# EDR\n"}]),
+                        on_event=lambda msg, task: events.append(msg))
+    orch.heartbeat_seconds = 0.05
+    orch.start("Write EDR-X-01", design=True)
+    start = events.index("Claude Code: writing the document...")
+    assert "still working" in events[start + 1]
+    assert any(e.startswith("  done in ") for e in events[start:])
+    assert any(e.startswith("Claude Code: $0.20 this round, $0.20 so far") for e in events)
+    assert any(e.startswith("OpenAI design review, round 1: sending ") for e in events)
+    assert "  design review: accept, 0 finding(s), 0 blocking" in events
+    assert any(e.startswith("DOC_REVIEW -> DESIGN_READY  (design review accepted)") for e in events)

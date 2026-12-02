@@ -63,10 +63,14 @@ def build_orchestrator(repos: list[Repo]) -> Orchestrator:
         architect=OpenAIArchitectReviewer(cfg.openai, target_notes=combined_notes(repos),
                                           principles=principles),
         implementer=ClaudeCodeImplementer(cfg.claude, primary.root, mcp_config=mcp,
-                                          principles=principles),
+                                          principles=principles, on_progress=_claude_progress),
         on_event=lambda msg, task: print(f"[{task.id}] {msg}", file=sys.stderr, flush=True),
         others=others,
     )
+
+
+def _claude_progress(message: str) -> None:
+    print(f"    claude: {message}", file=sys.stderr, flush=True)
 
 
 def combined_notes(repos: list[Repo]) -> str:

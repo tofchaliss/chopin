@@ -159,6 +159,12 @@ $CHOPIN abort                                     # keep the branches, return to
 $CHOPIN history
 ```
 
+While it works, chopin reports to the terminal (stderr): every state change with its reason;
+each long step (Claude Code, each OpenAI call, each check) when it starts, a "still working" line
+every minute, and how long it took; Claude Code's actions as it takes them (`claude: Read …`,
+`claude: Edit …`, `claude: Bash go test …`); the cost of each Claude round; and each review's
+verdict with its count of findings and blocking findings.
+
 Exit codes: 0 completed · 10 awaiting approval · 11 escalated · 12 failed · 13 rejected ·
 14 aborted · 15 awaiting VM verification. (`themis-ai` is the same command.)
 
