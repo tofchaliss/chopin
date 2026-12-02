@@ -187,9 +187,12 @@ class Orchestrator:
         return self.advance(task)
 
     def decide(self, task_id: str | None, granted: bool, *, by: str = "owner",
-               comment: str | None = None) -> Task:
-        """Record a human approve/reject for the pending approval, then resume."""
+               comment: str | None = None, title: str | None = None) -> Task:
+        """Record a human approve/reject for the pending approval, then resume.
+        ``title`` sets the pull request's title (and the final commit's)."""
         task = self.state.load(task_id)
+        if title:
+            task.pr_title = title.strip()
         if task.state is not TaskState.AWAITING_APPROVAL or task.approval is None:
             raise RuntimeError(f"task {task.id} is not awaiting approval (state {task.state.value})")
         task.approval.granted = granted
@@ -688,8 +691,9 @@ class Orchestrator:
     def _commit(self, task: Task) -> None:
         # Iteration commits already hold the code; this catches anything left in
         # the tree (normally nothing, since artifacts live outside the repository).
-        kind = "docs" if task.kind == "design" else "feat"
-        sha = self._commit_all(task, f"{kind}: {task.request}\n\nthemis-ai task {task.id}: "
+        headline = (self._pr_title(task) if task.kind == "design" or task.pr_title
+                    else f"feat: {task.request}")
+        sha = self._commit_all(task, f"{headline}\n\nthemis-ai task {task.id}: "
                                      f"reviewed and approved by the orchestrated workflow.")
         task.transition(TaskState.COMMITTED, sha or f"approved at {self.git.head()[:12]}")
 
@@ -756,9 +760,23 @@ class Orchestrator:
         return notes
 
     def _pr_title(self, task: Task) -> str:
-        summary = (task.request if task.kind == "design"
-                   else self._spec(task).summary or task.request).strip().splitlines()[0]
-        return summary if len(summary) <= 72 else summary[:69].rstrip() + "..."
+        """The owner's title (approve --title); for a design task, the title Claude
+        gave for the documents as they now stand, else the documents' names; for
+        a feature, the specification's summary."""
+        if task.pr_title:
+            title = task.pr_title
+        elif task.kind == "design":
+            given = re.findall(r"^\s*`?Title:\s*(.+?)`?\s*$", task.last_author_summary, re.M)
+            if given:
+                title = given[-1]
+            else:
+                docs = ", ".join(Path(d).stem for d in task.documents) or "design"
+                title = f"docs: {docs}: {task.request.strip().splitlines()[0]}"
+            if not title.lower().startswith("docs"):
+                title = f"docs: {title}"
+        else:
+            title = (self._spec(task).summary or task.request).strip().splitlines()[0]
+        return title if len(title) <= 72 else title[:69].rstrip() + "..."
 
     def _pr_body(self, task: Task, repo_name: str) -> str:
         if task.kind == "design":

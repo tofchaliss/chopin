@@ -202,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("task", nargs="?")
         if name in ("approve", "reject"):
             sp.add_argument("-m", "--comment")
+        if name == "approve":
+            sp.add_argument("--title", help="the pull request's title (default: chopin's own)")
         if name == "revise":
             given = sp.add_mutually_exclusive_group(required=True)
             given.add_argument("-m", "--message", help="your feedback on the proposed design")
@@ -289,7 +291,8 @@ def main(argv: list[str] | None = None) -> int:
             elif args.cmd == "reopen":
                 task = orch.reopen(args.task, args.message, where=args.where)
             elif args.cmd in ("approve", "reject"):
-                task = orch.decide(args.task, args.cmd == "approve", comment=args.comment)
+                task = orch.decide(args.task, args.cmd == "approve", comment=args.comment,
+                                   title=getattr(args, "title", None))
             elif args.cmd == "resume":
                 task = orch.resume(args.task, guidance=args.guidance, accept=args.accept)
             else:

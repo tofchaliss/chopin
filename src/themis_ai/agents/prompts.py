@@ -203,6 +203,11 @@ Rules:
 - Do not run git commands that change history or branches, and do not push.
 - End with a short summary: which documents, what changed, which findings you
   took, and which you did not and why.
+- The very last line of your summary is `Title: <title>`: a pull-request
+  title for the documents as they now stand (not for this round's request),
+  at most 72 characters, starting with `docs: ` and naming the document and,
+  where it has one, its revision. For example:
+  `Title: docs: EDR-PSIRT-02 revision 18, administrative fence lowering`.
 """
 
 

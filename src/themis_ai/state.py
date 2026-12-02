@@ -184,6 +184,8 @@ class Task:
     # A design task: Claude's summary of its last revision, shown to the next
     # review beside the previous findings.
     last_author_summary: str = ""
+    # The pull-request title the owner set on approve (--title); "" = chopin's own.
+    pr_title: str = ""
     # A design task: the owner asked to skip chopin's review after the next
     # revision (revise --no-review), e.g. because they bring a review of their own.
     skip_next_review: bool = False
