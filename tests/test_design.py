@@ -418,3 +418,29 @@ def test_design_review_context_follows_identifiers_and_named_records(design, rep
     assert "`nvdPublishedPageSize`:\ninternal/feed.go:1:const nvdPublishedPageSize = 200" in ctx
     assert "### docs/EDR-KNOWLEDGE-01.md (a record the document names)\n\n# EDR-KNOWLEDGE-01" in ctx
     assert "not named" not in ctx
+
+
+def test_export_then_revise_from_a_file_without_review(design, repo, config, monkeypatch, tmp_path, capsys):
+    cfg = tmp_path / "target.yaml"
+    cfg.write_text(f"target: {{name: themis}}\nworkflow: {{state_dir: {config.workflow.state_dir}}}\n")
+    architect = FakeArchitect()
+    author = FakeAuthor(repo, [{"docs/edr.md": "# EDR\n\nrevision 1\n"},
+                               {"docs/edr.md": "# EDR\n\nrevision 2, from ChatGPT's review\n"}])
+    monkeypatch.setattr(cli, "build_orchestrator",
+                        lambda repos: Orchestrator(repos[0].root, repos[0].cfg, architect, author))
+    base = ["-c", str(cfg), "-w", str(repo)]
+    assert cli.main(base + ["design", "Write EDR-X-01"]) == 10
+    capsys.readouterr()
+
+    out = tmp_path / "upload"
+    assert cli.main(base + ["export", "-o", str(out)]) == 0
+    assert capsys.readouterr().out.strip() == str(out / "edr.md")
+    assert (out / "edr.md").read_text() == "# EDR\n\nrevision 1\n"
+
+    review = tmp_path / "review.md"
+    review.write_text("P1: the fence must be compare-and-advance.\n")
+    assert cli.main(base + ["revise", "-f", str(review), "--no-review"]) == 10
+    assert "P1: the fence must be compare-and-advance." in author.calls[1]["feedback"]
+    assert len(architect.doc_reviews) == 1
+    assert cli.main(base + ["revise", "-f", str(tmp_path / "missing.md")]) == 2
+    assert "missing.md" in capsys.readouterr().err

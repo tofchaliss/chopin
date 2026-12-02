@@ -222,9 +222,14 @@ previous review and Claude's answer and says what is resolved. Its context is fo
 documents cite, where their code identifiers are used, and the records they name.
 `openai.reasoning_effort` (default `high`) applies to every OpenAI call.
 
-**Your own review instead:** `chopin revise --no-review -m "$(cat ~/review.md)"` has Claude apply
-your file (for example a review from the ChatGPT app) and brings the document straight back to
-you, without chopin's review.
+**Your own review instead** (for example in the ChatGPT app):
+
+```bash
+chopin export -o ~/Downloads                     # the document as it stands, to upload
+chopin revise -f ~/review.md --no-review         # Claude applies the saved review; back to you
+```
+
+`--no-review` skips chopin's own review of that revision; leave it out to have both.
 
 **One review on its own:** `chopin review --record EDR-PSIRT-02 [--at REF] [-m FOCUS]` reviews a
 record once, as it stands or as of a commit, with no task and no Claude, and saves the result

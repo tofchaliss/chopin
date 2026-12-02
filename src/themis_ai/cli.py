@@ -14,6 +14,10 @@
     chopin revise  [TASK] -m FEEDBACK    design discussion: architect redesigns with it
                                          (design task: Claude revises the document;
                                          --no-review: skip chopin's review of that revision)
+    chopin export  [TASK] [-o DIR]       write the task's documents to DIR (default: here),
+                                         e.g. to upload them for a review in ChatGPT
+    chopin revise  [TASK] -f REVIEW.md --no-review
+                                         Claude applies that review; back to you unreviewed
     chopin review --record DOC [--at REF] [-m FOCUS]
                                          one review of a record, no task and no Claude:
                                          compare chopin's reviewer with another
@@ -199,8 +203,10 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("approve", "reject"):
             sp.add_argument("-m", "--comment")
         if name == "revise":
-            sp.add_argument("-m", "--message", required=True,
-                            help="your feedback on the proposed design")
+            given = sp.add_mutually_exclusive_group(required=True)
+            given.add_argument("-m", "--message", help="your feedback on the proposed design")
+            given.add_argument("-f", "--file", type=Path,
+                               help="a file holding your feedback (e.g. a review saved from ChatGPT)")
             sp.add_argument("--no-review", action="store_true",
                             help="design task: Claude applies the feedback and the document comes "
                                  "back to you without chopin's review (e.g. you bring your own)")
@@ -222,6 +228,10 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("-m", "--focus", help="what to look at (default: the record as it stands)")
     review.add_argument("--primary", metavar="REPO",
                         help="with -p: the repository the record is in")
+    export = sub.add_parser("export", help="write a design task's documents to a folder")
+    export.add_argument("task", nargs="?")
+    export.add_argument("-o", "--out", type=Path, default=Path.cwd(),
+                        help="the folder to write to (default: the current folder)")
     sub.add_parser("history")
     args = p.parse_args(argv)
     ws = args.workspace.resolve()
@@ -245,6 +255,14 @@ def main(argv: list[str] | None = None) -> int:
         for row in state.history():
             print(f"{row['id']}  {row['state']:<18} {row['branch']:<50} {row['request'][:60]}")
         return 0
+    if args.cmd == "export":
+        try:
+            for path in build_orchestrator(repos).export_documents(args.task, args.out.expanduser()):
+                print(path)
+        except (FileNotFoundError, RuntimeError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        return 0
     if args.cmd == "review":
         orch = build_orchestrator(repos)
         try:
@@ -264,7 +282,8 @@ def main(argv: list[str] | None = None) -> int:
                 task = orch.start(" ".join(args.request), bases=bases, dry_run=args.dry_run,
                                   design=args.cmd == "design", record=getattr(args, "record", None))
             elif args.cmd == "revise":
-                task = orch.revise(args.task, args.message, review=not args.no_review)
+                feedback = args.file.expanduser().read_text() if args.file else args.message
+                task = orch.revise(args.task, feedback, review=not args.no_review)
             elif args.cmd == "verify":
                 task = orch.verify(args.task, args.message, where=args.where)
             elif args.cmd == "reopen":
@@ -277,6 +296,9 @@ def main(argv: list[str] | None = None) -> int:
                 task = orch.abort(args.task)
         except PreflightError as e:
             print(f"preflight: {e}", file=sys.stderr)
+            return 2
+        except OSError as e:
+            print(f"error: {e}", file=sys.stderr)
             return 2
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)

@@ -537,6 +537,21 @@ class Orchestrator:
             used += len(part)
         return "\n\n".join(out)
 
+    def export_documents(self, task_id: str | None, out_dir: Path) -> list[Path]:
+        """Write a design task's documents, as committed on its branch, into
+        ``out_dir`` (e.g. to upload them for a review elsewhere)."""
+        task = self.state.load(task_id)
+        docs = task.documents or ([task.record] if task.record else [])
+        if not docs:
+            raise RuntimeError(f"task {task.id} has no documents yet")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        written = []
+        for doc in docs:
+            out = out_dir / Path(doc).name
+            out.write_text(self.git.show(task.branch, doc))
+            written.append(out)
+        return written
+
     def review_record(self, name: str, *, at: str | None = None, focus: str | None = None
                       ) -> tuple[Review, Path]:
         """One design review of a record as it stands (or as it was at ``at``),
