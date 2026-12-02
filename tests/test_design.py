@@ -282,3 +282,40 @@ def test_long_steps_say_when_they_start_while_they_run_and_when_they_end(repo, c
     assert any(e.startswith("OpenAI design review, round 1: sending ") for e in events)
     assert "  design review: accept, 0 finding(s), 0 blocking" in events
     assert any(e.startswith("DOC_REVIEW -> DESIGN_READY  (design review accepted)") for e in events)
+
+
+def test_the_reviewer_gets_every_file_and_knows_the_tree_is_complete(design, repo):
+    deep = repo / "internal" / "knowledge" / "adapters" / "store"
+    deep.mkdir(parents=True)
+    for i in range(1600):   # more files than the old 1500-line cut
+        (repo / f"a{i:04d}.txt").write_text("x\n")
+    (deep / "store.go").write_text("package store\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "many files")
+    orch, architect, _ = design()
+    orch.start("Write EDR-X-01", design=True)
+    ctx = architect.doc_reviews[0]["context"]
+    assert "### File tree (complete: all 1604 files" in ctx
+    assert "internal/knowledge/adapters/store/: store.go" in ctx
+
+
+def test_a_tree_too_large_lists_folders_and_says_it_is_incomplete(monkeypatch):
+    from themis_ai import orchestrator as o
+    monkeypatch.setattr(o, "TREE_BUDGET_CHARS", 50)
+    tree = o._file_tree(["README.md", "internal/a/x.go", "internal/a/y.go", "internal/b/z.go"])
+    assert tree.startswith("### File tree (INCOMPLETE: folders only, 4 files in all")
+    assert "internal/a/ (2 files)" in tree and "x.go" not in tree
+
+
+def test_the_cost_budget_restarts_when_the_owner_steps_in(design, config):
+    config.workflow.max_cost_usd = 0.5    # a fake draft costs $0.20; a fake review next to nothing
+    orch, _, author = design(drafts=[{"docs/edr.md": f"{c}\n"} for c in "abcde"],
+                             reviews=[True, False, False, False])
+    task = orch.start("Write EDR-X-01", design=True)       # draft a: $0.20, accepted
+    task = orch.revise(task.id, "change b")                 # the window restarts at $0.20
+    # Counted from the revise: b ($0.20) and c ($0.40) stay within $0.50, d ($0.60) does not.
+    # Counted from the start, c would already have been the last ($0.60 in all).
+    assert task.state is TaskState.ESCALATED
+    assert len(author.calls) == 4
+    assert task.cost_window_start == pytest.approx(0.2, abs=0.01)
+    assert "since the owner last stepped in" in task.transitions[-1].note

@@ -27,6 +27,8 @@ Rules:
   request references something you cannot find (for example a module or
   requirement ID), or a decision you need is not in the context, say so under
   open_questions instead of inventing it.
+- The file tree says whether it is complete. A path missing from an
+  incomplete tree is unknown, not missing: say so instead of assuming.
 - Anything the notes say needs the owner's approval goes under
   open_questions, one item per decision.
 - Acceptance criteria must be objectively checkable from a diff plus a run of
@@ -46,6 +48,10 @@ are independent of it: do not assume its claims are true; verify them against
 the diff and the check output. A feature may span repositories: the diff and
 checks are grouped per repository, and the contract between them (APIs, event
 and evidence shapes, module pins) is part of what you review.
+
+The file tree in the repository context says whether it is complete. A path
+missing from a complete tree does not exist. A path missing from an
+incomplete tree is unknown: never report it as missing.
 
 Accept only if the change is correct and complete for the specification and
 complies with the target architecture notes below. Every finding must be
@@ -96,6 +102,10 @@ Every new or changed decision must trace to a source you can see: the
 request, the owner decisions given to you, or the repository. A decision that
 cites a review, a discussion or an owner choice you were not given, or that
 the request does not ask for, is a high finding: it may be made up.
+
+The file tree in the repository context says whether it is complete. A path
+missing from a complete tree does not exist. A path missing from an
+incomplete tree is unknown: never report it as missing.
 
 A decision that only the owner may take is not a defect when the document
 lists it for the owner (for example under its choices for the owner); it is
