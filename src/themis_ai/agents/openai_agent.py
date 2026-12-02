@@ -124,11 +124,13 @@ class OpenAIArchitectReviewer:
 
     def _call(self, instructions: str, content: str, name: str,
               schema: dict[str, Any]) -> tuple[dict[str, Any], Usage]:
+        extra = {"reasoning": {"effort": self.cfg.reasoning_effort}} if self.cfg.reasoning_effort else {}
         resp = self.client.responses.create(
             model=self.cfg.model,
             instructions=instructions,
             input=content,
             text={"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}},
+            **extra,
         )
         usage = Usage()
         if getattr(resp, "usage", None) is not None:

@@ -181,6 +181,12 @@ class Task:
     # the one a feature builds a step of, or the one a design task revises;
     # "" when there is none.
     record: str = ""
+    # A design task: Claude's summary of its last revision, shown to the next
+    # review beside the previous findings.
+    last_author_summary: str = ""
+    # A design task: the owner asked to skip chopin's review after the next
+    # revision (revise --no-review), e.g. because they bring a review of their own.
+    skip_next_review: bool = False
     # A design task's documents (repository paths), as of the last review.
     documents: list[str] = field(default_factory=list)
     # Dry run: build, test and review on local branches only — nothing is

@@ -210,6 +210,26 @@ several independent reviews, each turning into new numbered decisions, before st
   -g "..."` records an owner decision every later review sees, and `chopin resume --accept`
   takes the last findings as they are and goes to your approval.
 
+**The design reviewer** is asked to break the design, not only to check it against the code: for
+every write and message it builds the failure sequences (concurrent writers, a check repeated
+under its lock, content and stamp in one transaction, a crash or retry between steps, old and new
+binaries side by side, an effect that cannot be undone) and reads the document against itself.
+A risk that is only described, with an effect that cannot be undone, is a high finding unless the
+design enforces a control or the owner accepted it. Medium findings go back to Claude
+(`workflow.design_block_on_severity`), so naming and paths are kept at low. Each round it sees its
+previous review and Claude's answer and says what is resolved. Its context is focused
+(`openai.design_review_context_chars`, 250k): the complete file tree, CLAUDE.md, the files the
+documents cite, where their code identifiers are used, and the records they name.
+`openai.reasoning_effort` (default `high`) applies to every OpenAI call.
+
+**Your own review instead:** `chopin revise --no-review -m "$(cat ~/review.md)"` has Claude apply
+your file (for example a review from the ChatGPT app) and brings the document straight back to
+you, without chopin's review.
+
+**One review on its own:** `chopin review --record EDR-PSIRT-02 [--at REF] [-m FOCUS]` reviews a
+record once, as it stands or as of a commit, with no task and no Claude, and saves the result
+under `<state dir>/reviews/`. Use it to compare chopin's reviewer with another one on the same text.
+
 **An existing record** (`--record EDR-PSIRT-02`) starts the other way round: the reviewer reads
 the record as it stands first, and Claude takes in its findings as the next revision. This is the
 round the owner used to run by hand (paste the record into ChatGPT, paste its review into

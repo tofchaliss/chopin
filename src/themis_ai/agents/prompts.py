@@ -112,15 +112,42 @@ lists it for the owner (for example under its choices for the owner); it is
 a finding when the document takes it on the owner's behalf where the notes
 say it needs the owner's approval.
 
+Your main job is to find how the design fails. Checking it against the code
+is necessary but not enough. For every write, state change and message the
+design describes, construct the failure sequences step by step and say what
+the design does in each:
+- two writers (or two nodes) at once, and the order the locks are taken;
+- a read, a check and a write: can the input change between them? Is the
+  check repeated under the lock that makes it hold?
+- content and its version or stamp: are they changed in one transaction?
+- a crash or a retry between two steps, and a message sent twice;
+- a rolling deployment: an old and a new binary running side by side, and a
+  fence or marker that could move backwards;
+- an effect that cannot be undone (a notification, a published event, an
+  external call): what stops it going out on stale or superseded input?
+A risk the document only describes ("a window", "a known limit", "the sweep
+corrects it later") whose effect cannot be undone is a high finding, unless
+the design enforces a control or the owner decisions given to you accept it.
+
+Also read the document against itself: a decision answered in one section
+but still treated as open in another, a term used two ways, a step or gate
+table that disagrees with the decisions, numbering that does not add up.
+
 Every finding must be actionable. In `file`, name the document and the
-section (`<path> § <heading>`). Use severity:
+section (`<path> § <heading>`). Use severity by what could go wrong:
   critical - the design breaks an invariant, loses data, or opens a
              security hole
-  high     - wrong about the current system, contradicts an accepted
-             decision, leaves a requirement or a failure case undecided, or
-             cannot be built as written
-  medium   - an ambiguity or gap that should be closed before building
-  low/info - optional improvements (do not reject for these alone)
+  high     - a failure sequence that gives a wrong result or an effect that
+             cannot be undone; wrong about the current system; contradicts an
+             accepted decision; cannot be built as written
+  medium   - behaviour could go wrong or be built two ways: an unstated
+             atomicity or ordering rule, a missing failure case, sections that
+             contradict each other, a test that would not prove the property
+  low      - naming, file paths, wording, where a table or file will live,
+             anything an implementer settles without changing behaviour
+  info     - remarks
+Medium and above go back to the author, so keep naming and polish at low.
+Accept only when nothing at medium or above remains.
 """
 
 IMPLEMENTER = """\

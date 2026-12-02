@@ -202,13 +202,16 @@ class Orchestrator:
         self.state.save(task)
         return self.resume(task.id)
 
-    def revise(self, task_id: str | None, feedback: str, *, by: str = "owner") -> Task:
+    def revise(self, task_id: str | None, feedback: str, *, by: str = "owner",
+               review: bool = True) -> Task:
         """Design discussion: send the owner's feedback on the proposed design back
         to the architect for a new round. Only while the design awaits approval."""
         task = self.state.load(task_id)
         if (task.state is not TaskState.AWAITING_APPROVAL or task.approval is None
                 or task.approval.action != "approve_design"):
             raise RuntimeError(f"task {task.id} has no design awaiting approval (state {task.state.value})")
+        if not review and task.kind != "design":
+            raise RuntimeError("--no-review is for design tasks: a feature's design is always reviewed")
         round_no = len(task.design_rounds) + 1
         entry = {"round": round_no, "at": _now(), "by": by, "feedback": feedback}
         task.design_rounds.append(entry)
@@ -221,6 +224,9 @@ class Orchestrator:
             # The reviewer must see it too: a change the owner asked for is sourced,
             # not invented, and is not reopened.
             task.owner_guidance.append(feedback)
+            # The owner brings a review of their own: Claude applies it, and the
+            # document comes back to the owner without chopin's review.
+            task.skip_next_review = not review
             self._fresh_budgets(task)
             task.transition(TaskState.DRAFTING, f"revision {round_no} requested by {by}")
             self.state.save(task)
@@ -411,6 +417,7 @@ class Orchestrator:
         self._append_artifact(task, "implementation", f"## {heading}\n\n{result.summary}\n")
         if not result.ok:
             raise RuntimeError(f"design author failed: {result.summary[:500]}")
+        task.last_author_summary = result.summary
         label = f"revise {task.metrics.iterations}" if revising else "draft"
         self._commit_all(task, f"wip({task.id}): {label}\n\n{task.request}", actor="claude")
         task.pending_feedback = None
@@ -432,6 +439,12 @@ class Orchestrator:
             return
         task.documents = list(dict.fromkeys(
             ([task.record] if task.record else []) + [f for f in changed if (self.root / f).exists()]))
+        if task.skip_next_review:
+            task.skip_next_review = False
+            self.state.record_decision(task, "design-review-skipped", {"by": "owner"})
+            task.transition(TaskState.DESIGN_READY, "review skipped at the owner's request "
+                                                     "(revise --no-review)")
+            return
         oa = self.cfg.openai
         diff = self.git.diff(task.base_branch)
         # Documents go whole, smallest first, in up to half the input budget; a
@@ -450,26 +463,102 @@ class Orchestrator:
             documents += ("\n\nToo large to send whole; review their changes in the diff: "
                           + ", ".join(f"`{f}` ({(self.root / f).stat().st_size} bytes)" for f in by_diff))
         request = self._review_request(task)
-        # The context gets what the documents, the diff and the request leave.
+        previous = self.state.read_artifact(task.id, ARTIFACTS[ReviewKind.DESIGN])
+        if previous and task.last_author_summary:
+            request += ("\n\n## Your previous review\n\n" + previous
+                        + "\n\n## The author's answer to it\n\n" + task.last_author_summary
+                        + "\n\nStart your summary by saying, for each previous finding, whether it "
+                          "is resolved, partly resolved or still open. Do not raise again a finding "
+                          "the author answered with a reason you accept.")
+        # The context gets what the documents, the diff and the request leave,
+        # and no more than the design-review context budget.
         left = (oa.input_budget_chars - len(documents) - min(len(diff), oa.diff_budget_chars)
                 - len(request) - 20_000)
-        context = self._context(task, skip=set(task.documents), budget=max(left, 0))
+        context = self._cited_context(texts, skip=set(task.documents),
+                                      budget=max(min(left, oa.design_review_context_chars), 0))
         rounds = sum(1 for t in task.transitions if t.to_state == TaskState.DOC_REVIEW.value)
         size = len(request) + len(documents) + min(len(diff), oa.diff_budget_chars) + len(context)
         with self._working(task, f"OpenAI design review, round {rounds}: sending {_k(size)} characters"):
             review = self.architect.review_document(request, documents, diff, context)
         self._account(task, review.usage, "openai")
-        self._emit_verdict(task, review)
+        self._emit_verdict(task, review, self.cfg.workflow.design_block_on_severity)
         self._write_artifact(task, ReviewKind.DESIGN, review.to_markdown())
         self.state.record_decision(task, "design-review", {
             "accepted": review.accepted, "summary": review.summary,
             "findings": [asdict(f) for f in review.findings]})
-        blocking = review.blocking(self.cfg.workflow.block_on_severity)
+        blocking = review.blocking(self.cfg.workflow.design_block_on_severity)
         if not review.accepted or blocking:
             self._to_fixing(task, self._review_feedback(review, blocking),
                             f"design review rejected ({len(blocking)} blocking)")
             return
         task.transition(TaskState.DESIGN_READY, "design review accepted")
+
+    def _cited_context(self, texts: dict[str, str], skip: set[str], budget: int) -> str:
+        """A design review's context, within ``budget``: the primary repository's
+        complete file tree and CLAUDE.md; every file the documents cite by path
+        (in any repository of the project); where the code identifiers they name
+        are used (``nvdPublishedPageSize``, ``value.SelectRanges``); then the
+        records they name (``EDR-KNOWLEDGE-01``), whole, smallest first."""
+        text = "\n".join(texts.values())
+        paths = set(re.findall(r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+", text))
+        names = set(re.findall(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b", text))
+        idents = sorted(set(re.findall(r"\b[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+\b", text))
+                        | set(re.findall(r"\b[a-z][a-z0-9]*\.[A-Z][A-Za-z0-9]+\b", text)))
+        parts = [_file_tree(self.ws.all_files())]
+        if (self.root / "CLAUDE.md").exists() and "CLAUDE.md" not in skip:
+            parts.append(f"### CLAUDE.md\n\n{self.ws.read_file('CLAUDE.md')}")
+        cited, records = [], []
+        for name, repo in self.repos.items():
+            label = "" if name == self.primary else f"{name}:"
+            for f in repo.ws.all_files():
+                if name == self.primary and (f in skip or f == "CLAUDE.md"):
+                    continue
+                if f in paths:
+                    cited.append((label + f, repo.ws.read_file(f)))
+                elif f.endswith(".md") and Path(f).stem in names:
+                    records.append((label + f, repo.ws.read_file(f)))
+        parts += [f"### {f} (cited by the document)\n\n{t}" for f, t in sorted(cited, key=lambda c: len(c[1]))]
+        refs = []
+        for ident in idents[:80]:
+            hits = [h for h in self.ws.search_code(ident, limit=8) if not h.endswith(".md") and ".md:" not in h]
+            if hits:
+                refs.append(f"`{ident}`:\n" + "\n".join(hits[:5]))
+        if refs:
+            parts.append("### Where the document's code identifiers are used\n\n" + "\n\n".join(refs))
+        parts += [f"### {f} (a record the document names)\n\n{t}"
+                  for f, t in sorted(records, key=lambda c: len(c[1]))]
+        out, used = [], 0
+        for part in parts:
+            if used + len(part) > budget:
+                out.append(f"\n[... context truncated at {budget} characters; anything left out is "
+                           "not shown, not missing ...]")
+                break
+            out.append(part)
+            used += len(part)
+        return "\n\n".join(out)
+
+    def review_record(self, name: str, *, at: str | None = None, focus: str | None = None
+                      ) -> tuple[Review, Path]:
+        """One design review of a record as it stands (or as it was at ``at``),
+        with no task, no branch and no author: to compare chopin's reviewer
+        with another one on the same text. The review is saved in the state
+        directory under reviews/."""
+        path = self._resolve_record(name)
+        text = self.git.show(at, path) if at else self.ws.read_file(path)
+        documents = f"### {path}{f' (as of {at})' if at else ''}\n\n{text}"
+        request = focus or f"Review the design record `{path}` as it stands."
+        context = self._cited_context({path: text}, skip={path},
+                                      budget=self.cfg.openai.design_review_context_chars)
+        review = self.architect.review_document(request, documents, "", context)
+        stamp = _now().replace(":", "").replace("-", "")[:15]
+        out = self.state_root / "reviews" / f"{stamp}-{Path(path).stem}.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(f"<!-- {path}{f' at {at}' if at else ''}; model {self.cfg.openai.model}, "
+                       f"effort {self.cfg.openai.reasoning_effort or 'default'} -->\n\n"
+                       + review.to_markdown())
+        self.state.audit({"type": "record_review", "record": path, "at": at,
+                          "accepted": review.accepted, "findings": len(review.findings)})
+        return review, out
 
     def _document_gate(self, task: Task) -> None:
         """The owner reads every reviewed document; approving it also delivers it."""
@@ -727,8 +816,8 @@ class Orchestrator:
         beater.join()
         self._emit(f"  done in {_elapsed(start)}", task)
 
-    def _emit_verdict(self, task: Task, review: Review) -> None:
-        blocking = review.blocking(self.cfg.workflow.block_on_severity)
+    def _emit_verdict(self, task: Task, review: Review, threshold: str | None = None) -> None:
+        blocking = review.blocking(threshold or self.cfg.workflow.block_on_severity)
         self._emit(f"  {review.kind.value} review: {'accept' if review.accepted else 'reject'}, "
                    f"{len(review.findings)} finding(s), {len(blocking)} blocking", task)
 

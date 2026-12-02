@@ -399,3 +399,14 @@ def test_claude_progress_shows_repository_paths(tmp_path):
     impl._progress(json.dumps({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "name": "Edit", "input": {"file_path": f"{tmp_path.resolve()}/docs/edr.md"}}]}}))
     assert seen == ["Edit docs/edr.md"]
+
+
+def test_openai_calls_carry_the_reasoning_effort():
+    payload = {"verdict": "accept", "summary": "ok", "findings": []}
+    responses = FakeResponses([payload, payload])
+    OpenAIArchitectReviewer(OpenAIConfig(reasoning_effort="high"),
+                            client=SimpleNamespace(responses=responses)).review_document("r", "d", "", "c")
+    assert responses.calls[0]["reasoning"] == {"effort": "high"}
+    OpenAIArchitectReviewer(OpenAIConfig(reasoning_effort=""),
+                            client=SimpleNamespace(responses=responses)).review_document("r", "d", "", "c")
+    assert "reasoning" not in responses.calls[1]
