@@ -319,3 +319,102 @@ def test_the_cost_budget_restarts_when_the_owner_steps_in(design, config):
     assert len(author.calls) == 4
     assert task.cost_window_start == pytest.approx(0.2, abs=0.01)
     assert "since the owner last stepped in" in task.transitions[-1].note
+
+
+def test_revise_no_review_brings_the_document_straight_back(design):
+    orch, architect, author = design(drafts=[{"docs/edr.md": "# EDR\n\nv1\n"},
+                                             {"docs/edr.md": "# EDR\n\nv2 from my review\n"}])
+    task = orch.start("Write EDR-X-01", design=True)
+    task = orch.revise(task.id, "My ChatGPT review: P1 ...", review=False)
+    assert task.state is TaskState.AWAITING_APPROVAL
+    assert len(architect.doc_reviews) == 1 and len(author.calls) == 2
+    assert "review skipped at the owner's request" in task.transitions[-2].note
+    # The next revise is reviewed again.
+    task = orch.revise(task.id, "One more change")
+    assert len(architect.doc_reviews) == 2
+
+
+def test_no_review_is_refused_for_a_feature(build):
+    orch, _, _ = build()
+    orch.cfg.workflow.require_design_approval = True
+    task = orch.start("Make feature.txt say done")
+    with pytest.raises(RuntimeError, match="--no-review is for design tasks"):
+        orch.revise(task.id, "x", review=False)
+
+
+def test_the_reviewer_sees_its_previous_review_and_the_authors_answer(design):
+    orch, architect, _ = design(drafts=[{"docs/edr.md": "v1\n"}, {"docs/edr.md": "v2\n"}],
+                                reviews=[False, True])
+    orch.start("Write EDR-X-01", design=True)
+    first, second = architect.doc_reviews
+    assert "Your previous review" not in first["request"]
+    assert "## Your previous review\n\n# Design review: REJECT" in second["request"]
+    assert "D3 is wrong about today" in second["request"]
+    assert "## The author's answer to it\n\nwrote docs/edr.md" in second["request"]
+    assert "whether it is resolved, partly resolved or still open" in second["request"]
+
+
+def test_medium_findings_go_back_in_a_design_task(design, repo, config):
+    from themis_ai.agents.base import Finding, Review, Usage
+
+    class MediumReviewer(FakeArchitect):
+        def review_document(self, request, documents, diff, repo_context):
+            self.doc_reviews.append({"request": request})
+            if len(self.doc_reviews) == 1:
+                return Review(ReviewKind.DESIGN, True, "ok but", [Finding("medium", "atomicity unstated",
+                                                                          "docs/edr.md § D9", "say it")])
+            return Review(ReviewKind.DESIGN, True, "ok", [], Usage())
+
+    author = FakeAuthor(repo, [{"docs/edr.md": "v1\n"}, {"docs/edr.md": "v2\n"}])
+    orch = Orchestrator(repo, config, MediumReviewer(), author)
+    task = orch.start("Write EDR-X-01", design=True)
+    assert "atomicity unstated" in author.calls[1]["feedback"]
+    assert task.state is TaskState.AWAITING_APPROVAL
+
+
+def test_design_review_context_is_the_tree_claude_md_and_the_cited_files(design, repo, config):
+    (repo / "CLAUDE.md").write_text("# Rules\n\nR1 console logs.\n")
+    (repo / "internal" / "kn").mkdir(parents=True)
+    (repo / "internal" / "kn" / "store.go").write_text("package kn // FENCE\n")
+    (repo / "internal" / "kn" / "other.go").write_text("package kn // NOT CITED\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "code")
+    config.workflow.context_globs = ["README.md"]
+    orch, architect, _ = design(drafts=[{"docs/edr.md": "D9 changes `internal/kn/store.go`.\n"}])
+    orch.start("Write EDR-X-01", design=True)
+    ctx = architect.doc_reviews[0]["context"]
+    assert ctx.startswith("### File tree (complete:")
+    assert "R1 console logs." in ctx
+    assert "### internal/kn/store.go (cited by the document)\n\npackage kn // FENCE" in ctx
+    assert "NOT CITED" not in ctx and "### README.md" not in ctx
+
+
+def test_review_record_once_at_a_commit_without_a_task(design, psirt, config, state_dir):
+    old = git(psirt, "rev-parse", "HEAD").strip()
+    (psirt / "docs" / "EDR-PSIRT-02.md").write_text("# EDR-PSIRT-02\n\nRevision 16.\n")
+    git(psirt, "commit", "-qam", "r16")
+    orch, architect, author = design(reviews=[False])
+    review, saved = orch.review_record("EDR-PSIRT-02", at=old)
+    assert not review.accepted and author.calls == []
+    assert "### docs/EDR-PSIRT-02.md (as of " in architect.doc_reviews[0]["documents"]
+    assert "Revision 3." in architect.doc_reviews[0]["documents"]
+    assert "Revision 16" not in architect.doc_reviews[0]["documents"]
+    assert saved.parent == state_dir / "reviews" and "# Design review: REJECT" in saved.read_text()
+    assert not (state_dir / "tasks").exists() or not list((state_dir / "tasks").iterdir())
+
+
+def test_design_review_context_follows_identifiers_and_named_records(design, repo):
+    (repo / "internal").mkdir(exist_ok=True)
+    (repo / "internal" / "feed.go").write_text("const nvdPublishedPageSize = 200\n")
+    (repo / "docs").mkdir(exist_ok=True)
+    (repo / "docs" / "EDR-KNOWLEDGE-01.md").write_text("# EDR-KNOWLEDGE-01\n\nD5 cards are lazy.\n")
+    (repo / "docs" / "EDR-UNNAMED-01.md").write_text("# not named\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "code")
+    orch, architect, _ = design(drafts=[{"docs/edr.md": "The page is `nvdPublishedPageSize`; "
+                                                       "see EDR-KNOWLEDGE-01 D5.\n"}])
+    orch.start("Write EDR-X-01", design=True)
+    ctx = architect.doc_reviews[0]["context"]
+    assert "`nvdPublishedPageSize`:\ninternal/feed.go:1:const nvdPublishedPageSize = 200" in ctx
+    assert "### docs/EDR-KNOWLEDGE-01.md (a record the document names)\n\n# EDR-KNOWLEDGE-01" in ctx
+    assert "not named" not in ctx

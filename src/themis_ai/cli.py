@@ -12,7 +12,11 @@
     chopin design "..." --record EDR-PSIRT-02   the next review round of an existing record:
                                          OpenAI reviews it first, Claude revises it
     chopin revise  [TASK] -m FEEDBACK    design discussion: architect redesigns with it
-                                         (design task: Claude revises the document)
+                                         (design task: Claude revises the document;
+                                         --no-review: skip chopin's review of that revision)
+    chopin review --record DOC [--at REF] [-m FOCUS]
+                                         one review of a record, no task and no Claude:
+                                         compare chopin's reviewer with another
     chopin approve [TASK] [-m COMMENT]   grant the pending approval, continue
     chopin reject  [TASK] [-m COMMENT]   deny the pending approval, continue
     chopin resume  [TASK] [-g GUIDANCE] [--accept]  continue after escalation / failure
@@ -197,6 +201,9 @@ def main(argv: list[str] | None = None) -> int:
         if name == "revise":
             sp.add_argument("-m", "--message", required=True,
                             help="your feedback on the proposed design")
+            sp.add_argument("--no-review", action="store_true",
+                            help="design task: Claude applies the feedback and the document comes "
+                                 "back to you without chopin's review (e.g. you bring your own)")
         if name in ("verify", "reopen"):
             sp.add_argument("-m", "--message", required=True,
                             help="what you ran and what you saw")
@@ -207,6 +214,14 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--accept", action="store_true",
                             help="accept the findings of the review that escalated and move on, "
                                  "without a fix round")
+    review = sub.add_parser("review", help="review a record once, without a task or Claude")
+    review.add_argument("--record", required=True, metavar="DOC",
+                        help="the record: a path, or a name without its extension")
+    review.add_argument("--at", metavar="REF",
+                        help="review the record as of this commit or branch (default: the checkout)")
+    review.add_argument("-m", "--focus", help="what to look at (default: the record as it stands)")
+    review.add_argument("--primary", metavar="REPO",
+                        help="with -p: the repository the record is in")
     sub.add_parser("history")
     args = p.parse_args(argv)
     ws = args.workspace.resolve()
@@ -215,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         repos = load_repos(ws, args.config, args.project, getattr(args, "primary", None))
         bases = dict(b.split("=", 1) for b in getattr(args, "base", []))
         state = StateManager(resolve_state_dir(repos[0].cfg, repos[0].root))
-        if args.project is not None and args.cmd not in ("run", "design", "history"):
+        if args.project is not None and args.cmd not in ("run", "design", "review", "history"):
             # A task keeps the primary repository it was started with.
             try:
                 led = state.load(getattr(args, "task", None)).repo
@@ -230,6 +245,16 @@ def main(argv: list[str] | None = None) -> int:
         for row in state.history():
             print(f"{row['id']}  {row['state']:<18} {row['branch']:<50} {row['request'][:60]}")
         return 0
+    if args.cmd == "review":
+        orch = build_orchestrator(repos)
+        try:
+            review, saved = orch.review_record(args.record, at=args.at, focus=args.focus)
+        except (PreflightError, RuntimeError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(review.to_markdown())
+        print(f"saved: {saved}")
+        return 0
     if args.cmd == "status":
         task = state.load(args.task)
     else:
@@ -239,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
                 task = orch.start(" ".join(args.request), bases=bases, dry_run=args.dry_run,
                                   design=args.cmd == "design", record=getattr(args, "record", None))
             elif args.cmd == "revise":
-                task = orch.revise(args.task, args.message)
+                task = orch.revise(args.task, args.message, review=not args.no_review)
             elif args.cmd == "verify":
                 task = orch.verify(args.task, args.message, where=args.where)
             elif args.cmd == "reopen":

@@ -65,6 +65,11 @@ class LocalGit:
         self.guard.enforce("git_diff")
         return self._git("diff", "--name-only", "--no-renames", f"{base}...HEAD").splitlines()
 
+    def show(self, ref: str, path: str) -> str:
+        """A file's content at a commit or branch."""
+        self.guard.enforce("read_file")
+        return self._git("show", f"{ref}:{path}")
+
     def log(self, n: int = 20) -> str:
         self.guard.enforce("git_log")
         return self._git("log", f"-{n}", "--oneline", "--decorate")

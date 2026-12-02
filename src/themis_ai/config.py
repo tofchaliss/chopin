@@ -38,6 +38,13 @@ class OpenAIConfig:
     # and paths; prose is nearer 4), 700k characters is ~233k tokens. Each
     # repository's context_budget_chars is cut to fit what is left.
     input_budget_chars: int = 700_000
+    # How much context a design review gets beside its documents: the complete
+    # file tree, CLAUDE.md and the files the documents cite. Small on purpose:
+    # a reviewer with the document in front of it finds more than one that
+    # has to find the document in 700k characters.
+    design_review_context_chars: int = 250_000
+    # Reasoning effort for every OpenAI call ("" = the API's default).
+    reasoning_effort: str = "high"
     # Character budget for diffs sent to reviewers.
     diff_budget_chars: int = 150_000
     timeout_seconds: int = 600
@@ -107,6 +114,9 @@ class WorkflowConfig:
     final_review: bool = True
     # Reviewer findings at or above this severity block, whatever the verdict.
     block_on_severity: str = "high"
+    # The same for design reviews: medium findings (an unstated atomicity rule,
+    # sections that contradict each other) go back to the author too.
+    design_block_on_severity: str = "medium"
     # What happens after all gates pass:
     #   commit - commit on the feature branch (no approval needed)
     #   merge  - also merge into base_branch (approval required)
