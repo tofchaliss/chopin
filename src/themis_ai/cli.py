@@ -41,6 +41,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import statesync
 from .config import Repo, RuntimeConfig, load_project, resolve_state_dir
 from .agents.base import ReviewKind
 from .orchestrator import ARTIFACTS, Orchestrator, PreflightError
@@ -165,6 +166,19 @@ def render(task: Task, state: StateManager | None = None) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    synced: list[Path] = []
+    try:
+        return _main(argv, synced)
+    finally:
+        # Push what the command wrote, even when it stopped early.
+        for state_dir in synced:
+            try:
+                statesync.push(state_dir, f"chopin {' '.join((argv if argv is not None else sys.argv[1:])[:3])}"[:200])
+            except statesync.StateSyncError as e:
+                statesync.warn(e)
+
+
+def _main(argv: list[str] | None, synced: list[Path]) -> int:
     p = argparse.ArgumentParser(prog="chopin", description="chopin: orchestrated development of Themis "
                                 "and its AI Harness", formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=__doc__)
@@ -241,7 +255,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         repos = load_repos(ws, args.config, args.project, getattr(args, "primary", None))
         bases = dict(b.split("=", 1) for b in getattr(args, "base", []))
-        state = StateManager(resolve_state_dir(repos[0].cfg, repos[0].root))
+        state_dir = resolve_state_dir(repos[0].cfg, repos[0].root)
+        if statesync.enabled():
+            statesync.pull(state_dir)
+            synced.append(state_dir)
+        state = StateManager(state_dir)
         if args.project is not None and args.cmd not in ("run", "design", "review", "history"):
             # A task keeps the primary repository it was started with.
             try:
@@ -252,6 +270,9 @@ def main(argv: list[str] | None = None) -> int:
                 repos = load_repos(ws, args.config, args.project, led)
     except (FileNotFoundError, ValueError, KeyError) as e:
         print(f"config: {e}", file=sys.stderr)
+        return 2
+    except statesync.StateSyncError as e:
+        statesync.warn(e)
         return 2
     if args.cmd == "history":
         for row in state.history():

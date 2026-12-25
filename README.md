@@ -281,6 +281,23 @@ the VM again. Every verdict is recorded under `<state dir>/decisions/<task>/`.
 
 Single repository: `chopin -c config/targets/<target>.yaml -w <checkout> run "..."`.
 
+### In a Claude Code cloud session
+
+chopin also runs in a Claude Code cloud session, so design work does not need the laptop. The
+`themis-platform` cloud environment clones the three repositories side by side and installs
+chopin (`.venv`) in its setup script; the OpenAI key is a network secret on that environment for
+`api.openai.com` (the proxy adds it, so `OPENAI_API_KEY` can be any placeholder).
+
+- **State outlives the machine.** A cloud machine is reclaimed when idle, and a design task lasts
+  days. Set `CHOPIN_STATE_REPO` to a **private** git repository: each command first brings the
+  state directory up to date from it and, when it ends, commits and pushes what changed (branch
+  `CHOPIN_STATE_BRANCH`, default the project name, `themis-platform`). A pull is fast-forward
+  only; a state that diverged stops the command. Unset, state stays in `~/.chopin` as before.
+- **Pull requests through REST.** A cloud session refuses GitHub GraphQL, so `gh pr create`
+  fails there; chopin then opens the PR (or finds the open one) with `gh api` REST.
+- A design task needs no Go toolchain; a feature's quality gate needs what the target's gate
+  needs.
+
 ## Targets
 
 | Target | Config | Architecture notes | Gate | Design approval |

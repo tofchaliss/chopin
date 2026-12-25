@@ -107,7 +107,7 @@ class LocalGit:
         return parse_github_repo(url)
 
     def open_pull_request(self, tool: str, *, base: str, branch: str, title: str, body: str,
-                          approved: bool) -> str:
+                          approved: bool, remote: str = "origin") -> str:
         """Open a PR with the GitHub CLI (or return the existing one); returns its URL."""
         self.guard.enforce("open_pr", approved=approved)
         proc = subprocess.run([tool, "pr", "create", "--base", base, "--head", branch,
@@ -119,6 +119,22 @@ class LocalGit:
                                   cwd=self.workspace, capture_output=True, text=True)
         if existing.returncode == 0 and existing.stdout.strip():
             return existing.stdout.strip().splitlines()[-1]
+        # Where GitHub GraphQL is refused (a cloud session), `gh pr` fails but the
+        # REST API works: open the PR, or find the open one, through `gh api`.
+        gh_repo = self.github_repo(remote)
+        if gh_repo:
+            rest = subprocess.run([tool, "api", f"repos/{gh_repo}/pulls", "--method", "POST",
+                                   "-f", f"title={title}", "-f", f"head={branch}",
+                                   "-f", f"base={base}", "-F", "body=@-", "--jq", ".html_url"],
+                                  cwd=self.workspace, input=body, capture_output=True, text=True)
+            if rest.returncode == 0 and rest.stdout.strip():
+                return rest.stdout.strip().splitlines()[-1]
+            owner = gh_repo.split("/", 1)[0]
+            found = subprocess.run([tool, "api", f"repos/{gh_repo}/pulls?head={owner}:{branch}&state=open",
+                                    "--jq", ".[0].html_url // empty"],
+                                   cwd=self.workspace, capture_output=True, text=True)
+            if found.returncode == 0 and found.stdout.strip():
+                return found.stdout.strip().splitlines()[-1]
         raise GitError(f"{tool} pr create failed: {(proc.stderr or proc.stdout).strip()[:500]}")
 
     def push(self, remote: str, branch: str, *, approved: bool) -> None:
