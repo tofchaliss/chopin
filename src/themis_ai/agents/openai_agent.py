@@ -1,14 +1,18 @@
 """OpenAI architecture / review agent.
 
-One model, four roles (architect, code reviewer, security reviewer, final
-approver), selected by prompt. Outputs are constrained with JSON schemas so the
-orchestrator gets typed verdicts, not prose it has to interpret.
+Four roles (architect, code reviewer, security reviewer, final approver) and
+the design reviewer, selected by prompt. Design work (specification, design
+review) uses the design model at the highest effort, in the background; code
+reviews use the code-review model. Outputs are constrained with JSON schemas so
+the orchestrator gets typed verdicts; each review writes its full reasoning
+(`analysis`) before them.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 
 from ..config import OpenAIConfig
@@ -39,6 +43,8 @@ REVIEW_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
+        # First, so the model reasons in full before it rules.
+        "analysis": {"type": "string"},
         "verdict": {"type": "string", "enum": ["accept", "reject"]},
         "summary": {"type": "string"},
         "findings": {
@@ -56,7 +62,7 @@ REVIEW_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["verdict", "summary", "findings"],
+    "required": ["analysis", "verdict", "summary", "findings"],
 }
 
 
@@ -85,7 +91,7 @@ class OpenAIArchitectReviewer:
         data, usage = self._call(
             self._role(prompts.ARCHITECT),
             f"## Request\n\n{request}\n\n## Repository context\n\n{repo_context}",
-            "implementation_spec", SPEC_SCHEMA,
+            "implementation_spec", SPEC_SCHEMA, design=True,
         )
         return Spec(**data, usage=usage)
 
@@ -103,6 +109,7 @@ class OpenAIArchitectReviewer:
             summary=data["summary"],
             findings=[Finding(**f) for f in data["findings"]],
             usage=usage,
+            analysis=data.get("analysis", ""),
         )
 
     def review_document(self, request: str, documents: str, diff: str,
@@ -112,7 +119,7 @@ class OpenAIArchitectReviewer:
             f"## Request\n\n{request}\n\n## The documents as they stand\n\n{documents}\n\n"
             f"## What this task changed\n\n```diff\n{_truncate(diff, self.cfg.diff_budget_chars)}\n```"
             f"\n\n## Repository context\n\n{repo_context}",
-            "design_review", REVIEW_SCHEMA,
+            "design_review", REVIEW_SCHEMA, design=True,
         )
         return Review(
             kind=ReviewKind.DESIGN,
@@ -120,18 +127,36 @@ class OpenAIArchitectReviewer:
             summary=data["summary"],
             findings=[Finding(**f) for f in data["findings"]],
             usage=usage,
+            analysis=data.get("analysis", ""),
         )
 
     def _call(self, instructions: str, content: str, name: str,
-              schema: dict[str, Any]) -> tuple[dict[str, Any], Usage]:
-        extra = {"reasoning": {"effort": self.cfg.reasoning_effort}} if self.cfg.reasoning_effort else {}
+              schema: dict[str, Any], *, design: bool = False) -> tuple[dict[str, Any], Usage]:
+        model = self.cfg.design_model if design else self.cfg.model
+        effort = self.cfg.design_reasoning_effort if design else self.cfg.reasoning_effort
+        extra = {"reasoning": {"effort": effort}} if effort else {}
+        if design:
+            # A long think runs in the background and is polled: no HTTP request
+            # is held open for the whole of it.
+            extra["background"] = True
         resp = self.client.responses.create(
-            model=self.cfg.model,
+            model=model,
             instructions=instructions,
             input=content,
             text={"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}},
             **extra,
         )
+        deadline = time.monotonic() + self.cfg.design_timeout_seconds
+        while getattr(resp, "status", None) in ("queued", "in_progress"):
+            if time.monotonic() > deadline:
+                self.client.responses.cancel(resp.id)
+                raise RuntimeError(f"OpenAI {name} took longer than {self.cfg.design_timeout_seconds}s")
+            time.sleep(self.cfg.poll_seconds)
+            resp = self.client.responses.retrieve(resp.id)
+        status = getattr(resp, "status", None)
+        if status not in (None, "completed"):
+            detail = getattr(resp, "error", None) or getattr(resp, "incomplete_details", None)
+            raise RuntimeError(f"OpenAI {name} ended {status}: {detail}")
         usage = Usage()
         if getattr(resp, "usage", None) is not None:
             usage.input_tokens = getattr(resp.usage, "input_tokens", 0) or 0

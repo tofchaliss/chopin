@@ -220,7 +220,15 @@ design enforces a control or the owner accepted it. Medium findings go back to C
 previous review and Claude's answer and says what is resolved. Its context is focused
 (`openai.design_review_context_chars`, 250k): the complete file tree, CLAUDE.md, the files the
 documents cite, where their code identifiers are used, and the records they name.
-`openai.reasoning_effort` (default `high`) applies to every OpenAI call.
+**Models by kind of work.** Design is where depth pays, so every design call (the
+architect's specification, every design review and `chopin review`) goes to
+`openai.design_model` (default `gpt-5.5-pro`) at `openai.design_reasoning_effort` (`xhigh`), run
+in the background and polled (`design_timeout_seconds`, 3600) so a long think is never cut off.
+Code reviews use `openai.model` (`gpt-5.5`, `THEMIS_AI_OPENAI_MODEL` overrides it) at
+`openai.reasoning_effort` (`high`). Claude Code writes design documents with `claude.design_model`
+(`claude-fable-5-2`), so a design is a discussion between Fable and the GPT design reviewer, round
+by round, and writes code with `claude.model` (`claude-opus-5-5`). Every review writes its full
+reasoning (`analysis`) before its verdict, and the saved review shows it.
 
 **Your own review instead** (for example in the ChatGPT app):
 

@@ -43,8 +43,15 @@ class OpenAIConfig:
     # a reviewer with the document in front of it finds more than one that
     # has to find the document in 700k characters.
     design_review_context_chars: int = 250_000
-    # Reasoning effort for every OpenAI call ("" = the API's default).
+    # Reasoning effort for code reviews ("" = the API's default).
     reasoning_effort: str = "high"
+    # Design work (the architect's specification and every design review) is
+    # where depth pays: the strongest model at the highest effort. These calls
+    # run in the background and are polled, so a long think is not cut off.
+    design_model: str = "gpt-5.5-pro"
+    design_reasoning_effort: str = "xhigh"
+    design_timeout_seconds: int = 3600
+    poll_seconds: float = 10.0
     # Character budget for diffs sent to reviewers.
     diff_budget_chars: int = 150_000
     timeout_seconds: int = 600
@@ -55,7 +62,10 @@ class ClaudeConfig:
     """Implementation side (Claude Code, headless)."""
 
     binary: str = "claude"
-    model: str | None = None
+    # Code: the latest Opus. Design documents (chopin design): Fable, which
+    # discusses the design with the OpenAI design reviewer round by round.
+    model: str | None = "claude-opus-5-5"
+    design_model: str | None = "claude-fable-5-2"
     permission_mode: str = "acceptEdits"
     # Claude edits the tree; the orchestrator owns every git write. Claude is
     # therefore allowed to read/edit/run builds and tests, but not touch git
