@@ -82,6 +82,8 @@ class Review:
     summary: str
     findings: list[Finding] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
+    # The reviewer's full reasoning, written out before its verdict.
+    analysis: str = ""
 
     def blocking(self, threshold: str) -> list[Finding]:
         t = SEVERITIES.index(threshold)
@@ -89,7 +91,10 @@ class Review:
 
     def to_markdown(self) -> str:
         verdict = "ACCEPT" if self.accepted else "REJECT"
-        lines = [f"# {self.kind.value.title()} review: {verdict}", "", self.summary, "", "## Findings", ""]
+        lines = [f"# {self.kind.value.title()} review: {verdict}", "", self.summary, ""]
+        if self.analysis.strip():
+            lines += ["## Analysis", "", self.analysis.strip(), ""]
+        lines += ["## Findings", ""]
         if not self.findings:
             lines.append("- (none)")
         for f in self.findings:

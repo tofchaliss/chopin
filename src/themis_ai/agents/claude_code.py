@@ -103,7 +103,7 @@ class ClaudeCodeImplementer:
 
     def build_command(self, prompt: str, session_id: str | None,
                       extra_dirs: list[Path] | None = None,
-                      role: str = prompts.IMPLEMENTER) -> list[str]:
+                      role: str = prompts.IMPLEMENTER, model: str | None = None) -> list[str]:
         cmd = [
             self.cfg.binary, "-p", prompt,
             # One event per line, so progress can be shown while Claude works;
@@ -116,8 +116,9 @@ class ClaudeCodeImplementer:
             cmd += ["--allowedTools", *self.cfg.allowed_tools]
         if self.cfg.disallowed_tools:
             cmd += ["--disallowedTools", *self.cfg.disallowed_tools]
-        if self.cfg.model:
-            cmd += ["--model", self.cfg.model]
+        model = model or self.cfg.model
+        if model:
+            cmd += ["--model", model]
         if self.mcp_config:
             cmd += ["--mcp-config", str(self.mcp_config)]
         for d in extra_dirs or []:
@@ -154,7 +155,8 @@ class ClaudeCodeImplementer:
                       f"summarise what you changed.\n\n## Task\n\n{request}\n\n## Feedback\n\n{feedback}")
         else:
             prompt = f"Write the design document this task asks for, in this repository.\n\n## Task\n\n{request}"
-        return self._run(self.build_command(prompt, session_id, role=prompts.DOCUMENT_WRITER), env)
+        return self._run(self.build_command(prompt, session_id, role=prompts.DOCUMENT_WRITER,
+                                            model=self.cfg.design_model), env)
 
     def _run(self, cmd: list[str], env: dict[str, str] | None) -> ImplementationResult:
         try:

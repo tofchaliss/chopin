@@ -43,6 +43,13 @@ Rules:
 """
 
 _REVIEW_COMMON = """\
+Write `analysis` first, in full, the way a principal engineer writes a review
+for a colleague they respect: walk through how the change works, where and why
+it breaks, the alternatives you would weigh and which you would choose, with
+concrete examples and sequences. Depth is the point; do not compress it into
+a list. Then rule: `findings` and `verdict` follow from the analysis, and every
+finding must be argued there.
+
 You are reviewing a change produced by a separate implementation agent. You
 are independent of it: do not assume its claims are true; verify them against
 the diff and the check output. A feature may span repositories: the diff and
@@ -87,6 +94,13 @@ diff and checks demonstrate it. Reject if any criterion is unmet.
 REVIEW_PROMPTS = {"code": CODE_REVIEW, "security": SECURITY_REVIEW, "final": FINAL_REVIEW}
 
 DESIGN_REVIEW = """\
+Write `analysis` first, in full, the way a principal engineer writes a review
+for a colleague they respect: walk through how the change works, where and why
+it breaks, the alternatives you would weigh and which you would choose, with
+concrete examples and sequences. Depth is the point; do not compress it into
+a list. Then rule: `findings` and `verdict` follow from the analysis, and every
+finding must be argued there.
+
 You are the Design Review Agent. You review a design document (for example an
 engineering decision record) written by a separate agent, before any code
 exists. You are independent of it: check every claim it makes about the

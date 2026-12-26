@@ -136,7 +136,8 @@ def test_openai_design_and_review():
     review_payload = {"verdict": "reject", "summary": "missing tests", "findings": [
         {"severity": "high", "file": "a.go", "message": "no tests", "required_change": "add tests"}]}
     responses = FakeResponses([spec_payload, review_payload])
-    agent = OpenAIArchitectReviewer(OpenAIConfig(model="test-model"), client=SimpleNamespace(responses=responses))
+    agent = OpenAIArchitectReviewer(OpenAIConfig(model="test-model", design_model="design-model"),
+                                    client=SimpleNamespace(responses=responses))
 
     spec = agent.design("Implement KN-MODULE-4", "ctx")
     assert spec.summary == spec_payload["summary"] and spec.usage.input_tokens == 7
@@ -144,7 +145,12 @@ def test_openai_design_and_review():
     assert not review.accepted and review.blocking("high")[0].file == "a.go"
 
     first, second = responses.calls
-    assert first["model"] == "test-model"
+    # The specification is design work: the design model, in the background.
+    assert first["model"] == "design-model" and first["background"] is True
+    assert first["reasoning"] == {"effort": "xhigh"}
+    # A code review: the code-review model, held open as before.
+    assert second["model"] == "test-model" and "background" not in second
+    assert second["reasoning"] == {"effort": "high"}
     assert first["text"]["format"]["strict"] is True
     assert "Security Agent" in second["instructions"]
 
@@ -411,11 +417,68 @@ def test_claude_progress_shows_repository_paths(tmp_path):
 
 
 def test_openai_calls_carry_the_reasoning_effort():
-    payload = {"verdict": "accept", "summary": "ok", "findings": []}
+    payload = {"analysis": "a", "verdict": "accept", "summary": "ok", "findings": []}
     responses = FakeResponses([payload, payload])
-    OpenAIArchitectReviewer(OpenAIConfig(reasoning_effort="high"),
+    OpenAIArchitectReviewer(OpenAIConfig(design_reasoning_effort="xhigh"),
                             client=SimpleNamespace(responses=responses)).review_document("r", "d", "", "c")
-    assert responses.calls[0]["reasoning"] == {"effort": "high"}
-    OpenAIArchitectReviewer(OpenAIConfig(reasoning_effort=""),
+    assert responses.calls[0]["reasoning"] == {"effort": "xhigh"}
+    OpenAIArchitectReviewer(OpenAIConfig(design_reasoning_effort=""),
                             client=SimpleNamespace(responses=responses)).review_document("r", "d", "", "c")
     assert "reasoning" not in responses.calls[1]
+
+
+class PolledResponses:
+    """A background response: queued, then in progress, then done."""
+
+    def __init__(self, final_status="completed", payload=None):
+        self.final_status, self.payload = final_status, payload or {
+            "analysis": "Walks through the failure sequence ...", "verdict": "reject",
+            "summary": "s", "findings": []}
+        self.retrieved, self.cancelled = 0, []
+
+    def create(self, **kwargs):
+        return SimpleNamespace(id="resp_1", status="queued")
+
+    def retrieve(self, rid):
+        self.retrieved += 1
+        if self.retrieved < 2:
+            return SimpleNamespace(id=rid, status="in_progress")
+        return SimpleNamespace(id=rid, status=self.final_status, output_text=json.dumps(self.payload),
+                               error="boom", usage=SimpleNamespace(input_tokens=1, output_tokens=2))
+
+    def cancel(self, rid):
+        self.cancelled.append(rid)
+
+
+def test_design_review_is_polled_until_done_and_keeps_the_analysis():
+    responses = PolledResponses()
+    agent = OpenAIArchitectReviewer(OpenAIConfig(poll_seconds=0), client=SimpleNamespace(responses=responses))
+    review = agent.review_document("r", "d", "", "c")
+    assert responses.retrieved == 2 and not review.accepted
+    assert review.analysis.startswith("Walks through")
+    assert "## Analysis" in review.to_markdown() and "failure sequence" in review.to_markdown()
+
+
+def test_design_review_that_fails_is_reported():
+    agent = OpenAIArchitectReviewer(OpenAIConfig(poll_seconds=0),
+                                    client=SimpleNamespace(responses=PolledResponses("failed")))
+    with pytest.raises(RuntimeError, match="ended failed: boom"):
+        agent.review_document("r", "d", "", "c")
+
+
+def test_design_review_past_its_deadline_is_cancelled():
+    responses = PolledResponses()
+    responses.retrieve = lambda rid: SimpleNamespace(id=rid, status="in_progress")
+    agent = OpenAIArchitectReviewer(OpenAIConfig(poll_seconds=0, design_timeout_seconds=0),
+                                    client=SimpleNamespace(responses=responses))
+    with pytest.raises(RuntimeError, match="took longer"):
+        agent.review_document("r", "d", "", "c")
+    assert responses.cancelled == ["resp_1"]
+
+
+def test_claude_writes_documents_with_the_design_model_and_code_with_the_code_model(tmp_path):
+    impl = ClaudeCodeImplementer(ClaudeConfig(), tmp_path)
+    code = impl.build_command("p", None)
+    doc = impl.build_command("p", None, model=impl.cfg.design_model)
+    assert code[code.index("--model") + 1] == "claude-opus-5-5"
+    assert doc[doc.index("--model") + 1] == "claude-fable-5-2"
