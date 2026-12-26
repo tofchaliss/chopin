@@ -1,0 +1,39 @@
+# chopin target config for tofchaliss/chopin itself: chopin develops chopin.
+# Run it on a SEPARATE clone (config/projects/chopin-self.yaml points at
+# <base>/chopin-work), never on the checkout chopin runs from: the task
+# switches branches and edits files under the running orchestrator.
+target:
+  name: chopin
+  notes_file: chopin.md
+tests:
+  # The repository's own suite, in a venv kept in the work clone (.venv is
+  # gitignored), created on first use.
+  command:
+    - sh
+    - -c
+    - >-
+      [ -x .venv/bin/python ] || { python3 -m venv .venv && .venv/bin/pip install -q -e '.[all,dev]'; };
+      .venv/bin/python -m pytest -q
+  timeout_seconds: 1200
+lint:
+  command: []
+openai:
+  context_budget_chars: 250000
+workflow:
+  base_branch: main
+  branch_prefix: agent/
+  max_iterations: 3
+  # Every chopin change waits for the owner's design approval.
+  require_design_approval: true
+  # Push the branch and open a PR after the owner approves the push. No VM:
+  # chopin's proof is its own test suite.
+  delivery: push
+  pull_request: true
+  verification: none
+  context_globs:
+    - CLAUDE.md
+    - AGENT.md
+    - README.md
+    - pyproject.toml
+    - src/themis_ai/**/*.py
+    - config/**/*.yaml

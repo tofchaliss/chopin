@@ -237,6 +237,15 @@ def test_shipped_themis_target_config_loads(tmp_path):
     assert cfg.themis.services["knowledge"].endswith(":8085/api/v1")
 
 
+def test_shipped_chopin_target_config_loads(tmp_path):
+    cfg = RuntimeConfig.load(tmp_path, TARGETS / "chopin.yaml")
+    assert cfg.target.name == "chopin"
+    assert "Agents reason, the orchestrator controls" in cfg.target.notes()
+    assert cfg.workflow.require_design_approval is True
+    assert (cfg.workflow.delivery, cfg.workflow.verification) == ("push", "none")
+    assert "pytest -q" in cfg.tests.command[-1]
+
+
 def test_shipped_harness_target_config_loads(tmp_path):
     cfg = RuntimeConfig.load(tmp_path, TARGETS / "themis-ai-runtime.yaml")
     assert cfg.target.name == "themis-ai-runtime"

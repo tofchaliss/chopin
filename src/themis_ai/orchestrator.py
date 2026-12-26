@@ -746,7 +746,8 @@ class Orchestrator:
             try:
                 url = repo.git.open_pull_request(
                     self.cfg.workflow.pr_tool, base=base, branch=task.branch,
-                    title=self._pr_title(task), body=self._pr_body(task, repo.name), approved=True)
+                    title=self._pr_title(task), body=self._pr_body(task, repo.name), approved=True,
+                    remote=repo.cfg.workflow.remote)
                 notes.append(f"{repo.name}: PR {url}")
             except (GitError, OSError) as e:
                 gh_repo = repo.git.github_repo(repo.cfg.workflow.remote)

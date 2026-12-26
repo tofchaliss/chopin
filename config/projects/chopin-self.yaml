@@ -1,0 +1,11 @@
+# chopin developing chopin. The workspace is a separate clone, beside this one:
+#   <base>/chopin       the checkout chopin runs from (never edited by a task)
+#   <base>/chopin-work  git clone https://github.com/tofchaliss/chopin chopin-work
+#
+#   chopin -p config/projects/chopin-self.yaml run "..."
+# Task state: $CHOPIN_HOME/chopin-self or ~/.chopin/chopin-self.
+name: chopin-self
+repos:
+  - name: chopin
+    path: ../../../chopin-work
+    config: ../targets/chopin.yaml
