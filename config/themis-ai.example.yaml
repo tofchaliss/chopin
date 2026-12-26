@@ -5,7 +5,7 @@
 #   name: my-repo
 #   notes_file: my-repo.md     # architecture rules for the OpenAI roles (relative to this file)
 openai:
-  model: gpt-5                   # or set THEMIS_AI_OPENAI_MODEL
+  model: gpt-5.5                 # or set THEMIS_AI_OPENAI_MODEL
   api_key_env: OPENAI_API_KEY
 claude:
   permission_mode: acceptEdits
