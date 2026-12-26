@@ -27,7 +27,7 @@ STATE_HOME_ENV = "CHOPIN_HOME"
 class OpenAIConfig:
     """Architecture / review side."""
 
-    model: str = "gpt-5"
+    model: str = "gpt-5.5"
     # Name of the environment variable holding the API key. The key itself is
     # never written to config or state.
     api_key_env: str = "OPENAI_API_KEY"
